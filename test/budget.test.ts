@@ -1,0 +1,207 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { LoopUnblock } from "../src/loop-unblock.ts"
+
+function call(tool: string, input: unknown = {}) {
+  return { tool, input }
+}
+
+const START = 1_700_000_000_000
+
+test("the time budget stops a turn that runs over its minutes", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 5, now: () => clock })
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.noteUserMessage("s1", "fix the failing test")
+  clock += 4 * 60_000
+  assert.equal(unblock.before("s1", bash).kind, "allow")
+
+  clock += 2 * 60_000
+  const verdict = unblock.before("s1", bash)
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 2)
+  assert.equal(verdict.kind === "block" ? verdict.budget?.kind : "", "time")
+  assert.match(verdict.kind === "block" ? verdict.message : "", /running for 6 minutes/)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /use a different tool/)
+})
+
+test("the time budget starts over after the intervention", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 5, now: () => clock })
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.noteUserMessage("s1", "fix the failing test")
+  clock += 6 * 60_000
+  assert.equal(unblock.before("s1", bash).kind, "block")
+
+  clock += 2 * 60_000
+  assert.equal(unblock.before("s1", bash).kind, "allow")
+
+  clock += 4 * 60_000
+  assert.equal(unblock.before("s1", bash).kind, "block")
+})
+
+test("a new user message gives the time budget back", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 5, now: () => clock })
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.noteUserMessage("s1", "first task")
+  clock += 6 * 60_000
+  assert.equal(unblock.before("s1", bash).kind, "block")
+
+  unblock.noteUserMessage("s1", "second task")
+  assert.equal(unblock.before("s1", bash).kind, "allow")
+})
+
+test("the failure budget stops a turn after the allowed failures", () => {
+  const unblock = new LoopUnblock({ maxConsecutiveFailures: 3 })
+  const test = call("bash", { command: "npm test" })
+  const build = call("bash", { command: "npm run build" })
+  const lint = call("bash", { command: "npm run lint" })
+  const format = call("bash", { command: "npm run format" })
+
+  unblock.after("s1", test, "FAIL: 2 tests failed", "error")
+  unblock.after("s1", build, "FAIL: cannot find module", "error")
+  assert.equal(unblock.before("s1", lint).kind, "allow")
+
+  unblock.after("s1", lint, "FAIL: 3 problems", "error")
+  const verdict = unblock.before("s1", format)
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 2)
+  assert.equal(verdict.kind === "block" ? verdict.budget?.kind : "", "failures")
+  assert.match(verdict.kind === "block" ? verdict.message : "", /3 failed tool results in a row/)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /Already tried:/)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /npm test/)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /use a different tool/)
+})
+
+test("a successful call ends the streak of failures", () => {
+  const unblock = new LoopUnblock({ maxConsecutiveFailures: 2 })
+  const test = call("bash", { command: "npm test" })
+  const build = call("bash", { command: "npm run build" })
+  const lint = call("bash", { command: "npm run lint" })
+
+  unblock.after("s1", test, "FAIL", "error")
+  unblock.after("s1", build, "ok", "completed")
+  assert.equal(unblock.before("s1", lint).kind, "allow")
+
+  unblock.after("s1", lint, "FAIL", "error")
+  assert.equal(unblock.before("s1", call("bash", { command: "npm run docs" })).kind, "allow")
+
+  unblock.after("s1", call("bash", { command: "npm run docs" }), "FAIL", "error")
+  assert.equal(unblock.before("s1", call("bash", { command: "npm run bench" })).kind, "block")
+})
+
+test("a budget spends the restart budget that the loop levels spend", () => {
+  const unblock = new LoopUnblock({ maxConsecutiveFailures: 1 })
+  const one = call("bash", { command: "npm test" })
+  const two = call("bash", { command: "npm run build" })
+  const three = call("bash", { command: "npm run lint" })
+  const four = call("bash", { command: "npm run format" })
+
+  unblock.after("s1", one, "FAIL", "error")
+  const first = unblock.before("s1", two)
+  assert.equal(first.kind === "block" ? first.level : 0, 2)
+  assert.equal(unblock.relaunchCount("s1"), 1)
+
+  unblock.after("s1", two, "FAIL", "error")
+  const second = unblock.before("s1", three)
+  assert.equal(second.kind === "block" ? second.level : 0, 2)
+  assert.equal(unblock.relaunchCount("s1"), 2)
+
+  unblock.after("s1", three, "FAIL", "error")
+  const third = unblock.before("s1", four)
+  assert.equal(third.kind === "block" ? third.level : 0, 4)
+  assert.match(third.kind === "block" ? third.message : "", /what you need from the user/i)
+  assert.equal(unblock.relaunchCount("s1"), 2)
+})
+
+test("the token budget stops a turn that spends over its tokens", () => {
+  const unblock = new LoopUnblock({ maxTokensPerTurn: 1000 })
+  unblock.noteUserMessage("s1", "summarize the repository")
+  unblock.noteUsage("s1", { input: 600, output: 200, reasoning: 0, cache: { read: 0, write: 0 } })
+
+  assert.equal(unblock.before("s1", call("read", { filePath: "a.ts" })).kind, "allow")
+
+  unblock.noteUsage("s1", { input: 900, output: 400, reasoning: 0, cache: { read: 0, write: 0 } })
+  const verdict = unblock.before("s1", call("read", { filePath: "b.ts" }))
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 2)
+  assert.equal(verdict.kind === "block" ? verdict.budget?.kind : "", "tokens")
+  assert.match(verdict.kind === "block" ? verdict.message : "", /used 1300 tokens/)
+})
+
+test("a new user message gives the token budget back", () => {
+  const unblock = new LoopUnblock({ maxTokensPerTurn: 1000 })
+  const usage = { input: 900, output: 400, reasoning: 0, cache: { read: 0, write: 0 } }
+
+  unblock.noteUserMessage("s1", "first task")
+  unblock.noteUsage("s1", usage)
+  assert.equal(unblock.before("s1", call("read", { filePath: "a.ts" })).kind, "block")
+
+  unblock.noteUserMessage("s1", "second task")
+  assert.equal(unblock.before("s1", call("read", { filePath: "a.ts" })).kind, "allow")
+})
+
+test("the time budget is 30 minutes by default", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ now: () => clock })
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.noteUserMessage("s1", "fix the failing test")
+  clock += 29 * 60_000
+  assert.equal(unblock.before("s1", bash).kind, "allow")
+
+  clock += 2 * 60_000
+  assert.equal(unblock.before("s1", bash).kind, "block")
+})
+
+test("the failure budget allows 10 failures by default", () => {
+  const unblock = new LoopUnblock()
+  const commands = [
+    "npm test",
+    "npm run build",
+    "npm run lint",
+    "npm run format",
+    "npm run check",
+    "npm run docs",
+    "npm run bench",
+    "npm run e2e",
+    "npm run audit",
+  ]
+  for (const command of commands) unblock.after("s1", call("bash", { command }), "FAIL", "error")
+  assert.equal(unblock.before("s1", call("bash", { command: "npm run release" })).kind, "allow")
+
+  unblock.after("s1", call("bash", { command: "npm run release" }), "FAIL", "error")
+  assert.equal(unblock.before("s1", call("bash", { command: "npm run deploy" })).kind, "block")
+})
+
+test("the token budget is off by default", () => {
+  const unblock = new LoopUnblock()
+  unblock.noteUsage("s1", { input: 10_000_000, output: 5_000_000, reasoning: 0, cache: { read: 0, write: 0 } })
+  assert.equal(unblock.before("s1", call("read", { filePath: "a.ts" })).kind, "allow")
+})
+
+test("a budget of zero turns the budget off", () => {
+  const unblock = new LoopUnblock({
+    maxTurnMinutes: 0,
+    maxConsecutiveFailures: 0,
+    maxTokensPerTurn: 0,
+    now: () => 0,
+  })
+  unblock.after("s1", call("bash", { command: "npm test" }), "FAIL", "error")
+  unblock.noteUsage("s1", { input: 10_000_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
+  assert.equal(unblock.before("s1", call("bash", { command: "npm test" })).kind, "allow")
+})
+
+test("the budgets never block a command that waits", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 1, maxConsecutiveFailures: 1, now: () => clock })
+  const sleep = call("bash", { command: "sleep 5" })
+
+  unblock.after("s1", sleep, "FAIL", "error")
+  clock += 10 * 60_000
+  assert.equal(unblock.before("s1", sleep).kind, "allow")
+})

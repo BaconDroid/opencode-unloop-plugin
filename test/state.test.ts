@@ -1,0 +1,259 @@
+import assert from "node:assert/strict"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { test } from "node:test"
+import plugin from "../src/index.ts"
+import { LoopUnblock } from "../src/loop-unblock.ts"
+import { parseState, readState, stateFromValue, statePath, writeState } from "../src/state.ts"
+
+type Hook = (event: never) => Promise<void> | void
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+async function host(options: Record<string, unknown> = {}, directory?: string, hangWait = false) {
+  const hooks: Record<string, Hook> = {}
+  const prompts: { sessionID: string; text: string }[] = []
+  const interrupts: string[] = []
+  const created: unknown[] = []
+  const storage = new Map<string, unknown>()
+  const queue: unknown[] = []
+  let wake: (() => void) | undefined
+
+  const ctx = {
+    location: directory ? { project: { directory } } : undefined,
+    storage: {
+      get: async (key: string) => storage.get(key),
+      set: async (key: string, value: unknown) => void storage.set(key, value),
+      remove: async (key: string) => void storage.delete(key),
+    },
+    tool: { hook: async (name: string, callback: Hook) => void (hooks["tool." + name] = callback) },
+    session: {
+      hook: async (name: string, callback: Hook) => void (hooks["session." + name] = callback),
+      interrupt: async ({ sessionID }: { sessionID: string }) => void interrupts.push(sessionID),
+      wait: async () => {
+        if (hangWait) await new Promise(() => {})
+      },
+      prompt: async ({ sessionID, text }: { sessionID: string; text: string }) => void prompts.push({ sessionID, text }),
+      create: async (input: unknown) => {
+        created.push(input)
+        return { id: "fresh-1" }
+      },
+    },
+    event: {
+      subscribe: () => ({
+        async *[Symbol.asyncIterator]() {
+          for (;;) {
+            while (queue.length) yield queue.shift()
+            await new Promise<void>((resolve) => {
+              wake = resolve
+            })
+          }
+        },
+      }),
+    },
+    options,
+  }
+
+  await plugin.setup(ctx as never)
+
+  let id = 0
+  async function run(tool: string, input: unknown, result: unknown = "same output", sessionID = "s1") {
+    const event = { tool, sessionID, input, id: "call" + ++id, agent: "build", messageID: "m1", codemode: false }
+    try {
+      await hooks["tool.execute.before"]!(event as never)
+    } catch (error) {
+      return "BLOCKED: " + (error as Error).message
+    }
+    await hooks["tool.execute.after"]!({ ...event, status: "completed", result: { output: result } } as never)
+    return "ran"
+  }
+
+  async function userMessage(text: string, sessionID = "s1") {
+    await hooks["session.prompt"]!({ sessionID, prompt: { text } } as never)
+  }
+
+  async function idle(sessionID = "s1") {
+    queue.push({ id: "e1", created: 0, type: "session.idle", data: { sessionID } })
+    wake?.()
+    await tick()
+  }
+
+  return { run, userMessage, idle, prompts, interrupts, created, storage, hooks }
+}
+
+async function loop(session: Awaited<ReturnType<typeof host>>) {
+  await session.userMessage("make the test suite green")
+  await session.run("bash", { command: "npm test" })
+  await session.run("bash", { command: "npm test" })
+  await session.run("bash", { command: "npm test" })
+  await session.run("bash", { command: "npm test" })
+  return session.run("bash", { command: "npm test" })
+}
+
+test("the state of a session is written when a loop reaches level 3", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  try {
+    const { run, userMessage } = await host({}, directory, true)
+    await userMessage("make the test suite green")
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    const blocked = await run("bash", { command: "npm test" })
+    assert.match(blocked, /stopped this turn/)
+
+    const raw = JSON.parse(await readFile(statePath(directory, "s1"), "utf8"))
+    assert.equal(raw.v, 1)
+    assert.equal(raw.goal, "make the test suite green")
+    assert.deepEqual(raw.slate, ["- bash `npm test` > same output (2x)"])
+    assert.equal(raw.journal.length, 2)
+    assert.deepEqual(Object.keys(raw.journal[0]).sort(), ["label", "sig", "summary", "tool"])
+    assert.equal(raw.journal[0].tool, "bash")
+    assert.equal(raw.journal[0].label, "bash `npm test`")
+    assert.equal(raw.journal[0].summary, "same output")
+    assert.equal(typeof raw.journal[0].sig, "string")
+    assert.equal(typeof raw.attempts["1:" + raw.journal[0].sig], "number")
+    assert.equal(raw.relaunches, 1)
+    assert.equal(typeof raw.updatedAt, "number")
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("the state of a session is kept as a record once the restart is done", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  try {
+    const { run, userMessage } = await host({}, directory)
+    await userMessage("make the test suite green")
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await tick()
+
+    const raw = JSON.parse(await readFile(statePath(directory, "s1"), "utf8"))
+    assert.deepEqual(raw.slate, [])
+    assert.equal(raw.goal, "make the test suite green")
+    assert.equal(raw.journal.length, 2)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("the state is read back when the memory of the plugin is gone", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  try {
+    const first = await host({}, directory, true)
+    await loop(first)
+    await tick()
+
+    const second = await host({}, directory)
+    await second.idle("s1")
+    assert.equal(second.prompts.length, 1)
+    assert.equal(second.prompts[0]?.sessionID, "s1")
+    assert.match(second.prompts[0]?.text ?? "", /\[loop-unblock\]/)
+    assert.match(second.prompts[0]?.text ?? "", /Goal: make the test suite green/)
+    assert.match(second.prompts[0]?.text ?? "", /npm test/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("the restart of the same session is the default", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  try {
+    const { run, userMessage, prompts, created } = await host({}, directory)
+    await userMessage("make the test suite green")
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await tick()
+
+    assert.equal(created.length, 0)
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0]?.sessionID, "s1")
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a fresh session takes the place of the restart of the same session", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  try {
+    const { run, userMessage, prompts, created, interrupts } = await host(
+      { freshContextRelaunch: true },
+      directory,
+    )
+    await userMessage("make the test suite green")
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await tick()
+
+    assert.deepEqual(interrupts, ["s1"])
+    assert.equal(created.length, 1)
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0]?.sessionID, "fresh-1")
+    assert.match(prompts[0]?.text ?? "", /Goal: make the test suite green/)
+    assert.match(prompts[0]?.text ?? "", /npm test/)
+    assert.match(prompts[0]?.text ?? "", /step 1/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("the state falls back to the storage when the project directory is not known", async () => {
+  const { run, userMessage, storage } = await host({}, undefined, true)
+  await userMessage("make the test suite green")
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await tick()
+
+  const stored = storage.get("relaunch/s1")
+  assert.ok(stored)
+  const state = stateFromValue(stored)
+  assert.equal(state?.v, 1)
+  assert.equal(state?.goal, "make the test suite green")
+  assert.deepEqual(state?.slate, ["- bash `npm test` > same output (2x)"])
+})
+
+test("the state file of a session is written and read", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  try {
+    const engine = new LoopUnblock()
+    engine.noteUserMessage("s1", "fix the tests")
+    engine.after("s1", { tool: "bash", input: { command: "npm test" } }, "FAIL")
+    engine.after("s1", { tool: "bash", input: { command: "npm test" } }, "FAIL")
+    engine.before("s1", { tool: "bash", input: { command: "npm test" } })
+
+    const path = await writeState(directory, "s1", engine.state("s1"))
+    assert.equal(path, statePath(directory, "s1"))
+    const state = await readState(directory, "s1")
+    assert.equal(state?.goal, "fix the tests")
+    assert.deepEqual(state?.slate, ["- bash `npm test` > FAIL (2x)"])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a text that is not a state is not a state", () => {
+  assert.equal(parseState("not json"), undefined)
+  assert.equal(parseState("[]"), undefined)
+  assert.equal(parseState('{"v":2,"slate":[]}'), undefined)
+  assert.equal(parseState('{"v":1}'), undefined)
+  assert.equal(stateFromValue(undefined), undefined)
+  assert.equal(stateFromValue({ v: 1, slate: ["- a"], relaunches: 2 })?.relaunches, 2)
+})
+
+test("the name of a session cannot leave the state directory", () => {
+  assert.equal(statePath("/tmp/project", "../../etc/passwd"), "/tmp/project/.loop-unblock/.._.._etc_passwd.json")
+})

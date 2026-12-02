@@ -1,0 +1,8 @@
+{"type":"user","sessionID":"s1","text":"make the build pass","ts":1700000000000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"ts":1700000001000}
+{"type":"after","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"result":"FAIL: 2 tests failed","failed":true,"ts":1700000002000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm run build"},"ts":1700000003000}
+{"type":"after","sessionID":"s1","tool":"bash","input":{"command":"npm run build"},"result":"FAIL: cannot find module 'vitest'","failed":true,"ts":1700000004000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm run lint"},"ts":1700000005000}
+{"type":"after","sessionID":"s1","tool":"bash","input":{"command":"npm run lint"},"result":"FAIL: 3 problems","failed":true,"ts":1700000006000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm run format"},"ts":1700000007000}

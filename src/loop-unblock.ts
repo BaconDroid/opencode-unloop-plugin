@@ -1,0 +1,957 @@
+/**
+ * opencode-unloop-plugin: the detection core.
+ *
+ * One journal per session (tool name, arguments, hash of the result). Before a
+ * call runs, the core decides whether it extends a cycle of period 1 to 3 that
+ * already repeated with identical results, and which level of the escalation
+ * applies.
+ *
+ * The core knows nothing about OpenCode: the adapters in `index.ts` (OpenCode
+ * 2.x) and `v1.ts` (OpenCode 1.x) feed it calls and act on its verdicts.
+ */
+import { createHash } from "node:crypto"
+
+/** Marks the prompt the plugin injects itself, so it is not read as a user message. */
+export const RELAUNCH_MARKER = "[loop-unblock]"
+
+export type ToolCall = { tool: string; input?: unknown }
+
+export type Level = 1 | 2 | 3 | 4
+
+/** How a tool call ended. "unknown" leaves the failure streak alone. */
+export type ResultStatus = "completed" | "error" | "unknown"
+
+/** The token counts the host reports for a session. */
+export type TokenUsage = {
+  input: number
+  output: number
+  reasoning: number
+  cache: { read: number; write: number }
+}
+
+/** The budget that stopped a call. */
+export type BudgetKind = "failures" | "tokens" | "time"
+
+export type Verdict =
+  | { kind: "allow" }
+  | {
+      kind: "block"
+      level: Level
+      /** The text the model sees as the tool error. */
+      message: string
+      /** What has been tried so far, one line per call of the cycle. */
+      slate: string[]
+      /** Length of the repeated cycle (1 = straight repetition), 0 for a budget. */
+      period: number
+      /** How often the model has repeated this cycle so far, 0 for a budget. */
+      attempt: number
+      /** Set when a budget, not a repeated cycle, stopped the call. */
+      budget?: { kind: BudgetKind; limit: number; observed: number }
+    }
+
+/** The reasoning-loop guard: the model repeats its own thinking. */
+export type ReasoningLoopOptions = {
+  /** Turns the guard off. On by default: a steer does not stop the turn. */
+  enabled?: boolean
+  /** The similarity two chunks of reasoning need to count as the same. */
+  threshold?: number
+  /** How many chunk pairs in a row must match. */
+  consecutive?: number
+  /** The size of a chunk of reasoning text, in characters. */
+  chunkSize?: number
+}
+
+export type Options = {
+  /** Automatic restarts per user message. */
+  maxRelaunches?: number
+  /** Sessions kept in memory. */
+  maxSessions?: number
+  /** Calls kept in the journal of a session. */
+  window?: number
+  /** Wall-clock minutes one turn may take. 0 turns the budget off. */
+  maxTurnMinutes?: number
+  /** Failed tool results in a row that are allowed. 0 turns the budget off. */
+  maxConsecutiveFailures?: number
+  /** Tokens one turn may spend. 0 turns the budget off. */
+  maxTokensPerTurn?: number
+  /** Starts a fresh session for the level-3 restart instead of the same one. */
+  freshContextRelaunch?: boolean
+  /** Prunes the repeated output from the context of a loop that reached level 3. */
+  pruneEnabled?: boolean
+  /** The reasoning-loop guard. */
+  reasoningLoop?: ReasoningLoopOptions
+  /** The clock, in milliseconds. Defaults to `Date.now`. */
+  now?: () => number
+}
+
+/** What a level-3 restart needs, and what the state file keeps. */
+export type LoopState = {
+  v: 1
+  goal?: string
+  slate: string[]
+  journal: { tool: string; label: string; summary: string; sig: string }[]
+  attempts: Record<string, number>
+  relaunches: number
+  updatedAt: number
+}
+
+/** A repeated region of the context, and the text that marks it. */
+export type PoisonMark = {
+  /** The text that starts the repeated region. Empty once it was pruned. */
+  fingerprint: string
+  /** The call the repeated output belongs to. */
+  label: string
+  /** The signature of that call. */
+  sig: string
+}
+
+/** A reasoning loop that was detected. */
+export type ReasoningLoop = {
+  /** The lowest similarity of the matching chunk pairs. */
+  similarity: number
+  /** How many chunk pairs matched in a row. */
+  consecutive: number
+  /** The offset in the reasoning text where the repeated region starts. */
+  cut: number
+}
+
+type Entry = {
+  tool: string
+  sig: string
+  result: string
+  label: string
+  summary: string
+  /** The first characters of the output: the fingerprint of a repeated region. */
+  head: string
+}
+
+type Cycle = {
+  period: number
+  entries: Entry[]
+}
+
+export type Pending = {
+  goal?: string
+  slate: string[]
+  /** The stamp of this restart. It tells two restarts of a session apart. */
+  updatedAt: number
+}
+
+/** The reasoning of the assistant message that is being streamed. */
+type Reasoning = {
+  messageID: string
+  ordinal: number
+  /** The text that is not chunked yet. */
+  tail: string
+  /** The offset of the tail in the whole reasoning text. */
+  offset: number
+  /** The last chunks of reasoning, oldest first. */
+  chunks: string[]
+  /** The offset of every chunk in the whole reasoning text. */
+  starts: number[]
+}
+
+type Session = {
+  journal: Entry[]
+  attempts: Map<string, number>
+  relaunches: number
+  goal?: string
+  pending?: Pending
+  /** The slate of the last blocked call. */
+  slate: string[]
+  turnStartedAt: number
+  consecutiveFailures: number
+  failures: Entry[]
+  tokens: number
+  tokenBaseline: number
+  reasoning: Reasoning
+  /** The reasoning interventions of this turn. */
+  interventions: number
+  /** When the last reasoning steer happened. */
+  lastSteerAt: number
+  /** When the last restart of the turn happened. */
+  lastRestartAt: number
+  /** The repeated regions of the context that are still to be pruned. */
+  poison: PoisonMark[]
+  /** The last stamp of a restart of this session. */
+  stamp: number
+}
+
+const DEFAULT_WINDOW = 30
+const DEFAULT_MAX_SESSIONS = 200
+const DEFAULT_MAX_RELAUNCHES = 2
+const DEFAULT_MAX_TURN_MINUTES = 30
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 10
+const DEFAULT_MAX_TOKENS_PER_TURN = 0
+const MAX_PERIOD = 3
+
+const DEFAULT_REASONING_THRESHOLD = 0.6
+const DEFAULT_REASONING_CONSECUTIVE = 3
+const DEFAULT_REASONING_CHUNK_SIZE = 600
+/** The chunks kept for the comparison. */
+const REASONING_WINDOW = 4
+/** The reasoning interventions one turn may spend. */
+const MAX_INTERVENTIONS = 2
+/** The milliseconds two interventions of a session are apart. */
+const INTERVENTION_COOLDOWN_MS = 5000
+/** The characters of the repeated output that mark it in the context. */
+const FINGERPRINT_CHARS = 64
+
+/** How deep the walk over a result goes, so a cyclic result cannot loop forever. */
+const MAX_DEPTH = 8
+
+const IGNORED_FIELDS = new Set(["description", "timeout", "title", "reason"])
+
+/**
+ * Fields of a result that differ between two runs of the same call: how long
+ * it took and when it ran. They must not change the hash of a result, or two
+ * runs of the same call never look the same.
+ */
+const VOLATILE_FIELDS = new Set([
+  "wallTimeSeconds",
+  "walltimeSeconds",
+  "wallTime",
+  "time",
+  "duration",
+  "durationMs",
+  "elapsed",
+  "elapsedMs",
+  "timestamp",
+  "timestamps",
+  "startedAt",
+  "finishedAt",
+  "createdAt",
+  "updatedAt",
+  "ts",
+])
+
+const WRITE_TOOL = /(^|[_.-])(edit|multiedit|write|patch|apply_patch)$/i
+
+const EXEMPT_SLEEP = /(^|[\s;&|(])sleep\b/
+const EXEMPT_WATCH = /(^|[\s;&|(])watch\b/
+const EXEMPT_TAIL = /(^|[\s;&|(])tail\b[^;&|]*\s-f(\s|$)/
+
+function text(value: unknown): string {
+  if (typeof value === "string") return value
+  try {
+    const encoded = JSON.stringify(value)
+    return encoded ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
+function hash(value: string): string {
+  return createHash("sha1").update(value).digest("hex")
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function normalizeInput(input: unknown): unknown {
+  if (!isRecord(input)) return input
+  const entries = Object.entries(input)
+    .filter(([key]) => !IGNORED_FIELDS.has(key))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  return Object.fromEntries(entries)
+}
+
+/** Hash of the tool and its arguments: two calls with the same hash do the same thing. */
+export function signature(call: ToolCall): string {
+  return hash(call.tool + "" + text(normalizeInput(call.input)))
+}
+
+/** The text of a content part, whatever the host calls it. */
+function partText(part: unknown): string | undefined {
+  if (typeof part === "string") return part
+  if (!isRecord(part)) return undefined
+  for (const key of ["text", "content", "output"]) {
+    const value = part[key]
+    if (typeof value === "string") return value
+  }
+  return undefined
+}
+
+/** The value without the fields that differ between two runs of the same call. */
+function stableValue(value: unknown, depth = 0): unknown {
+  if (Array.isArray(value)) {
+    if (depth > MAX_DEPTH) return String(value)
+    return value.map((item) => stableValue(item, depth + 1))
+  }
+  if (!isRecord(value)) return value
+  const stable: Record<string, unknown> = {}
+  for (const key of Object.keys(value).sort()) {
+    if (VOLATILE_FIELDS.has(key)) continue
+    stable[key] = stableValue(value[key], depth + 1)
+  }
+  return stable
+}
+
+/**
+ * The text of a result, whatever shape the host hands over. The text is
+ * stable: timings and timestamps are left out, so two runs of the same call
+ * with the same output give the same text and the same hash.
+ */
+export function resultText(result: unknown): string {
+  if (result == null) return ""
+  if (typeof result === "string") return result
+  if (!isRecord(result)) return text(result)
+
+  const content = result.content
+  if (Array.isArray(content)) {
+    const parts = content.map(partText).filter((part): part is string => part !== undefined)
+    if (parts.length > 0) return parts.join("\n")
+  }
+  if (typeof content === "string") return content
+  if (isRecord(content)) {
+    const part = partText(content)
+    if (part !== undefined) return part
+  }
+
+  const output = result.output
+  if (typeof output === "string") return output
+
+  for (const key of ["text", "message"]) {
+    const value = result[key]
+    if (typeof value === "string") return value
+  }
+
+  return text(stableValue(result))
+}
+
+function truncate(value: string, limit: number): string {
+  const flat = value.replace(/\s+/g, " ").trim()
+  return flat.length > limit ? flat.slice(0, limit - 1) + "..." : flat
+}
+
+/** A short description of a call, for the slate. */
+export function describe(call: ToolCall): string {
+  if (isRecord(call.input)) {
+    for (const key of ["command", "cmd"]) {
+      const value = call.input[key]
+      if (typeof value === "string" && value.trim()) return `${call.tool} \`${truncate(value, 80)}\``
+    }
+    for (const key of ["filePath", "path", "file", "pattern", "url"]) {
+      const value = call.input[key]
+      if (typeof value === "string" && value.trim()) return `${call.tool} ${truncate(value, 80)}`
+    }
+  }
+  return call.tool
+}
+
+/** True for commands that wait or follow a stream: they are never blocked. */
+export function isExempt(call: ToolCall): boolean {
+  if (!isRecord(call.input)) return false
+  const command = call.input.command ?? call.input.cmd
+  if (typeof command !== "string") return false
+  return EXEMPT_SLEEP.test(command) || EXEMPT_WATCH.test(command) || EXEMPT_TAIL.test(command)
+}
+
+/** True for tools that change files. */
+export function isEdit(call: ToolCall): boolean {
+  return WRITE_TOOL.test(call.tool)
+}
+
+/**
+ * Finds the cycle a call extends: a tail of the journal that repeats one
+ * block of `period` calls with identical results, where the call continues the
+ * repetition.
+ */
+export function findCycle(journal: Entry[], sig: string): Cycle | undefined {
+  const total = journal.length
+  for (let period = 1; period <= MAX_PERIOD; period++) {
+    for (let start = total - period * 2; start >= 0; start -= period) {
+      const suffix = journal.slice(start)
+      const block = suffix.slice(0, period)
+      const repeats = suffix.length / period
+      let same = true
+      for (let round = 1; round < repeats && same; round++) {
+        for (let index = 0; index < period; index++) {
+          const entry = suffix[round * period + index]!
+          if (entry.sig !== block[index]!.sig || entry.result !== block[index]!.result) {
+            same = false
+            break
+          }
+        }
+      }
+      if (!same) continue
+      if (block[0]!.sig !== sig) continue
+      return { period, entries: block }
+    }
+  }
+  return undefined
+}
+
+function cycleKey(cycle: Cycle): string {
+  return cycle.period + ":" + cycle.entries.map((entry) => entry.sig).join(",")
+}
+
+/** One line per call of the cycle, with how often it ran with the same result. */
+export function slateFor(journal: Entry[], cycle: Cycle): string[] {
+  return cycle.entries.map((entry) => {
+    const count = journal.filter((other) => other.sig === entry.sig && other.result === entry.result).length
+    return `- ${entry.label} > ${entry.summary} (${count}x)`
+  })
+}
+
+/** One line per distinct failed call, with how often it failed. */
+function failureSlate(failures: Entry[]): string[] {
+  const seen = new Set<string>()
+  const lines: string[] = []
+  for (const entry of failures) {
+    const key = entry.sig + ":" + entry.result
+    if (seen.has(key)) continue
+    seen.add(key)
+    const count = failures.filter((other) => other.sig === entry.sig && other.result === entry.result).length
+    lines.push(`- ${entry.label} > ${entry.summary} (${count}x)`)
+  }
+  return lines
+}
+
+/** Every token the host counted, cache reads and writes included. */
+export function totalTokens(usage: TokenUsage): number {
+  const cache = usage.cache ?? { read: 0, write: 0 }
+  return usage.input + usage.output + usage.reasoning + cache.read + cache.write
+}
+
+/** What the journal and the slate remember about a call. */
+function entryOf(call: ToolCall, result: unknown): Entry {
+  const output = resultText(result)
+  return {
+    tool: call.tool,
+    sig: signature(call),
+    result: hash(output),
+    label: describe(call),
+    summary: truncate(output, 120) || "(no output)",
+    head: output.slice(0, FINGERPRINT_CHARS),
+  }
+}
+
+/** The pairs of words that follow each other in a text. */
+export function bigrams(text: string): Set<string> {
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean)
+  const result = new Set<string>()
+  for (let index = 0; index < words.length - 1; index++) {
+    result.add(words[index] + " " + words[index + 1])
+  }
+  return result
+}
+
+/** How much two sets of bigrams overlap, from 0 to 1. */
+export function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let shared = 0
+  for (const item of a) if (b.has(item)) shared += 1
+  return shared / (a.size + b.size - shared)
+}
+
+/**
+ * Cuts the repeated region out of the messages of a context: the text that
+ * holds the fingerprint is truncated there and the marker takes its place.
+ * Returns the number of regions that were cut.
+ */
+export function prunePoisonedText(messages: unknown[], marks: PoisonMark[], marker: string): number {
+  if (marks.length === 0) return 0
+  let pruned = 0
+  const seen = new Set<string>()
+  const cut = (text: string): string => {
+    let out = text
+    for (const mark of marks) {
+      if (seen.has(mark.sig) || !mark.fingerprint) continue
+      const index = out.lastIndexOf(mark.fingerprint)
+      if (index < 0) continue
+      out = out.slice(0, index) + marker
+      mark.fingerprint = ""
+      seen.add(mark.sig)
+      pruned += 1
+    }
+    return out
+  }
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== "object") return
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item)
+      return
+    }
+    const record = node as Record<string, unknown>
+    if (typeof record.text === "string") {
+      record.text = cut(record.text)
+      return
+    }
+    const result = record.result
+    if (isRecord(result) && result.type === "text" && typeof result.value === "string") {
+      result.value = cut(result.value)
+      return
+    }
+    for (const value of Object.values(record)) {
+      if (value && typeof value === "object") walk(value)
+    }
+  }
+  walk(messages)
+  return pruned
+}
+
+/** The prompt the plugin injects to restart a stuck task. */
+export function relaunchText(pending: Pending): string {
+  return [
+    `${RELAUNCH_MARKER} Restart the task from step 1: the last turn repeated the same calls with identical results and made no progress.`,
+    "",
+    `Goal: ${pending.goal ?? "(the goal of the current user message)"}`,
+    "",
+    "Already tried (same calls, same results):",
+    ...pending.slate,
+    "",
+    "Start over from step 1 with the goal above. Do not repeat the calls above. If they fail again, use a different tool, use different arguments, or stop and ask the user.",
+  ].join("\n")
+}
+
+const BREAK_MENU = [
+  "Break the loop. Pick one:",
+  "- use a different tool,",
+  "- run the same tool with different arguments,",
+  "- stop and tell the user what you are stuck on, and ask for guidance.",
+].join("\n")
+
+export class LoopUnblock {
+  private readonly sessions = new Map<string, Session>()
+  private readonly maxRelaunches: number
+  private readonly maxSessions: number
+  private readonly window: number
+  private readonly maxTurnMinutes: number
+  private readonly maxConsecutiveFailures: number
+  private readonly maxTokensPerTurn: number
+  private readonly freshContextRelaunch: boolean
+  private readonly pruneEnabled: boolean
+  private readonly reasoningEnabled: boolean
+  private readonly reasoningThreshold: number
+  private readonly reasoningConsecutive: number
+  private readonly reasoningChunkSize: number
+  private readonly now: () => number
+
+  constructor(options: Options = {}) {
+    this.maxRelaunches = options.maxRelaunches ?? DEFAULT_MAX_RELAUNCHES
+    this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS
+    this.window = options.window ?? DEFAULT_WINDOW
+    this.maxTurnMinutes = options.maxTurnMinutes ?? DEFAULT_MAX_TURN_MINUTES
+    this.maxConsecutiveFailures = options.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES
+    this.maxTokensPerTurn = options.maxTokensPerTurn ?? DEFAULT_MAX_TOKENS_PER_TURN
+    this.freshContextRelaunch = options.freshContextRelaunch ?? false
+    this.pruneEnabled = options.pruneEnabled ?? false
+    const reasoning = options.reasoningLoop ?? {}
+    this.reasoningEnabled = reasoning.enabled ?? true
+    this.reasoningThreshold = reasoning.threshold ?? DEFAULT_REASONING_THRESHOLD
+    this.reasoningConsecutive = reasoning.consecutive ?? DEFAULT_REASONING_CONSECUTIVE
+    this.reasoningChunkSize = reasoning.chunkSize ?? DEFAULT_REASONING_CHUNK_SIZE
+    this.now = options.now ?? Date.now
+  }
+
+  private session(sessionID: string): Session {
+    let session = this.sessions.get(sessionID)
+    if (!session) {
+      session = {
+        journal: [],
+        attempts: new Map(),
+        relaunches: 0,
+        slate: [],
+        turnStartedAt: this.now(),
+        consecutiveFailures: 0,
+        failures: [],
+        tokens: 0,
+        tokenBaseline: 0,
+        reasoning: { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [] },
+        interventions: 0,
+        lastSteerAt: -1,
+        lastRestartAt: -1,
+        poison: [],
+        stamp: 0,
+      }
+      this.sessions.set(sessionID, session)
+      if (this.sessions.size > this.maxSessions) this.sessions.delete(this.sessions.keys().next().value!)
+    } else {
+      // Re-insert so the most recently active session is dropped last.
+      this.sessions.delete(sessionID)
+      this.sessions.set(sessionID, session)
+    }
+    return session
+  }
+
+  /** `allow` lets the call run, `block` refuses it and hands the model a message. */
+  before(sessionID: string, call: ToolCall): Verdict {
+    if (isExempt(call)) return { kind: "allow" }
+    const session = this.session(sessionID)
+    const sig = signature(call)
+    const cycle = findCycle(session.journal, sig)
+    if (cycle) {
+      const key = cycleKey(cycle)
+      const attempt = (session.attempts.get(key) ?? 0) + 1
+      session.attempts.set(key, attempt)
+
+      const slate = slateFor(session.journal, cycle)
+      session.slate = slate
+      let level = this.level(attempt, session.relaunches)
+      if (level === 3 && this.steeredRecently(session)) {
+        // A steer just happened: blocking the call is enough, a restart in the
+        // same breath would fight the steer.
+        level = 2
+      }
+      if (level === 3) {
+        session.relaunches += 1
+        session.pending = { goal: session.goal, slate, updatedAt: this.stamp(session) }
+        session.lastRestartAt = this.now()
+      }
+      if (attempt >= 3) this.markPoison(session, cycle)
+      return {
+        kind: "block",
+        level,
+        message: this.message(level, cycle, slate, attempt),
+        slate,
+        period: cycle.period,
+        attempt,
+      }
+    }
+    return this.budgetVerdict(session)
+  }
+
+  /** Records a call that ran. A file edit starts the journal over. */
+  after(sessionID: string, call: ToolCall, result: unknown, status: ResultStatus = "unknown"): void {
+    if (isExempt(call)) return
+    const session = this.session(sessionID)
+    if (isEdit(call)) {
+      session.journal = []
+      session.attempts.clear()
+      session.consecutiveFailures = 0
+      session.failures = []
+      return
+    }
+    const entry = entryOf(call, result)
+    session.journal.push(entry)
+    if (session.journal.length > this.window) session.journal.shift()
+    if (status === "error") this.pushFailure(session, entry)
+    else if (status === "completed") this.clearFailures(session)
+  }
+  /** A new user message: the budget of automatic restarts and the levels start over. */
+  noteUserMessage(sessionID: string, goal?: string): void {
+    const session = this.session(sessionID)
+    session.relaunches = 0
+    session.attempts.clear()
+    session.consecutiveFailures = 0
+    session.failures = []
+    session.turnStartedAt = this.now()
+    session.tokenBaseline = session.tokens
+    session.interventions = 0
+    session.reasoning = { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [] }
+    if (goal) session.goal = truncate(goal, 500)
+  }
+
+  /** The token totals the host reports for a session: they add up over the session. */
+  noteUsage(sessionID: string, usage: TokenUsage): void {
+    const session = this.session(sessionID)
+    session.tokens = totalTokens(usage)
+  }
+
+  /** A tool call that failed, counted towards the consecutive-failure budget. */
+  noteFailure(sessionID: string, call: ToolCall, result: unknown): void {
+    this.pushFailure(this.session(sessionID), entryOf(call, result))
+  }
+
+  /** A tool call that succeeded: the streak of failures ends here. */
+  noteSuccess(sessionID: string): void {
+    this.clearFailures(this.session(sessionID))
+  }
+
+  /** The restart waiting for the session to go idle, if there is one. */
+  takeRelaunch(sessionID: string): { text: string; slate: string[]; goal?: string; updatedAt: number } | undefined {
+    const session = this.sessions.get(sessionID)
+    const pending = session?.pending
+    if (!session || !pending) return undefined
+    session.pending = undefined
+    return {
+      text: relaunchText(pending),
+      slate: pending.slate,
+      goal: pending.goal,
+      updatedAt: pending.updatedAt,
+    }
+  }
+
+  /** The number of automatic restarts used since the last user message. */
+  relaunchCount(sessionID: string): number {
+    return this.sessions.get(sessionID)?.relaunches ?? 0
+  }
+
+  /** The state of a session: what a restart needs, and what the state file keeps. */
+  state(sessionID: string): LoopState {
+    const session = this.session(sessionID)
+    return {
+      v: 1,
+      ...(session.goal ? { goal: session.goal } : {}),
+      slate: session.slate,
+      journal: session.journal.map((entry) => ({
+        tool: entry.tool,
+        label: entry.label,
+        summary: entry.summary,
+        sig: entry.sig,
+      })),
+      attempts: Object.fromEntries(session.attempts),
+      relaunches: session.relaunches,
+      updatedAt: session.pending?.updatedAt ?? this.now(),
+    }
+  }
+
+  /**
+   * Feeds a piece of reasoning in. The text of one assistant message is cut
+   * into chunks, and a loop is a run of chunk pairs that look the same.
+   */
+  noteReasoning(sessionID: string, messageID: string, ordinal: number, delta: string): ReasoningLoop | undefined {
+    if (!this.reasoningEnabled) return undefined
+    if (!delta) return undefined
+    const session = this.session(sessionID)
+    const reasoning = session.reasoning
+    if (reasoning.messageID !== messageID || reasoning.ordinal !== ordinal) {
+      reasoning.messageID = messageID
+      reasoning.ordinal = ordinal
+      reasoning.tail = ""
+      reasoning.offset = 0
+      reasoning.chunks = []
+      reasoning.starts = []
+    }
+    reasoning.tail += delta
+    while (reasoning.tail.length >= this.reasoningChunkSize) {
+      reasoning.starts.push(reasoning.offset)
+      reasoning.chunks.push(reasoning.tail.slice(0, this.reasoningChunkSize))
+      reasoning.tail = reasoning.tail.slice(this.reasoningChunkSize)
+      reasoning.offset += this.reasoningChunkSize
+      if (reasoning.chunks.length > REASONING_WINDOW) {
+        reasoning.chunks.shift()
+        reasoning.starts.shift()
+      }
+    }
+    const similarities: number[] = []
+    for (let index = 1; index < reasoning.chunks.length; index++) {
+      similarities.push(jaccard(bigrams(reasoning.chunks[index - 1]!), bigrams(reasoning.chunks[index]!)))
+    }
+    if (similarities.length < this.reasoningConsecutive) return undefined
+    const run = similarities.slice(similarities.length - this.reasoningConsecutive)
+    if (!run.every((similarity) => similarity >= this.reasoningThreshold)) return undefined
+    const first = reasoning.starts[reasoning.starts.length - this.reasoningConsecutive - 1] ?? 0
+    return { similarity: Math.min(...run), consecutive: this.reasoningConsecutive, cut: first }
+  }
+
+  /**
+   * Claims the right to steer a reasoning loop. A turn may spend two of them,
+   * and two interventions of a session are at least the cooldown apart. The
+   * claim spends one unit of the restart budget, so repeated loops end in the
+   * level 3 and level 4 of the tool loop.
+   */
+  claimReasoningIntervention(sessionID: string): boolean {
+    if (!this.reasoningEnabled) return false
+    const session = this.session(sessionID)
+    if (session.interventions >= MAX_INTERVENTIONS) return false
+    const now = this.now()
+    if (session.lastSteerAt >= 0 && now - session.lastSteerAt < INTERVENTION_COOLDOWN_MS) return false
+    if (session.lastRestartAt >= 0 && now - session.lastRestartAt < INTERVENTION_COOLDOWN_MS) return false
+    session.interventions += 1
+    session.lastSteerAt = now
+    session.relaunches += 1
+    return true
+  }
+
+  /** The repeated regions of the context of a session that are still to be pruned. */
+  poisonMarks(sessionID: string): PoisonMark[] {
+    return this.sessions.get(sessionID)?.poison ?? []
+  }
+
+  /** Drops the regions that were pruned, so they are not pruned twice. */
+  clearPoisonMarks(sessionID: string): void {
+    const session = this.sessions.get(sessionID)
+    if (session) session.poison = []
+  }
+
+  /** True when the fresh session takes the place of the restart of the same session. */
+  get usesFreshContext(): boolean {
+    return this.freshContextRelaunch
+  }
+
+  private stamp(session: Session): number {
+    const now = this.now()
+    const stamp = now > session.stamp ? now : session.stamp + 1
+    session.stamp = stamp
+    return stamp
+  }
+
+  private level(attempt: number, relaunches: number): Level {
+    if (attempt >= 4) return 4
+    if (attempt === 3) return relaunches < this.maxRelaunches ? 3 : 4
+    if (attempt === 2) return 2
+    return 1
+  }
+
+  private steeredRecently(session: Session): boolean {
+    if (session.lastSteerAt < 0) return false
+    return this.now() - session.lastSteerAt < INTERVENTION_COOLDOWN_MS
+  }
+
+  private markPoison(session: Session, cycle: Cycle): void {
+    if (!this.pruneEnabled) return
+    const entry = cycle.entries[0]
+    if (!entry || !entry.head) return
+    if (session.poison.some((mark) => mark.sig === entry.sig)) return
+    session.poison.push({ fingerprint: entry.head, label: entry.label, sig: entry.sig })
+  }
+
+  private pushFailure(session: Session, entry: Entry): void {
+    session.failures.push(entry)
+    session.consecutiveFailures += 1
+  }
+
+  private clearFailures(session: Session): void {
+    session.consecutiveFailures = 0
+    session.failures = []
+  }
+
+  /** The budget that stopped the call, if any. The budgets are the backstop for turns that do not repeat. */
+  private budgetVerdict(session: Session): Verdict {
+    const failures = this.failureBudget(session)
+    if (failures) return failures
+    const tokens = this.tokenBudget(session)
+    if (tokens) return tokens
+    const time = this.timeBudget(session)
+    if (time) return time
+    return { kind: "allow" }
+  }
+
+  private failureBudget(session: Session): Verdict | undefined {
+    const limit = this.maxConsecutiveFailures
+    if (limit <= 0) return undefined
+    if (session.consecutiveFailures < limit) return undefined
+    return this.budgetBlock(
+      session,
+      "failures",
+      limit,
+      session.consecutiveFailures,
+      failureSlate(session.failures),
+      `you have had ${session.consecutiveFailures} failed tool results in a row, over the budget of ${limit}.`,
+    )
+  }
+
+  private tokenBudget(session: Session): Verdict | undefined {
+    const limit = this.maxTokensPerTurn
+    if (limit <= 0) return undefined
+    const used = session.tokens - session.tokenBaseline
+    if (used < limit) return undefined
+    return this.budgetBlock(
+      session,
+      "tokens",
+      limit,
+      used,
+      [],
+      `this turn has used ${used} tokens, over the budget of ${limit}.`,
+    )
+  }
+
+  private timeBudget(session: Session): Verdict | undefined {
+    const limit = this.maxTurnMinutes
+    if (limit <= 0) return undefined
+    const elapsed = Math.floor((this.now() - session.turnStartedAt) / 60_000)
+    if (elapsed < limit) return undefined
+    return this.budgetBlock(
+      session,
+      "time",
+      limit,
+      elapsed,
+      [],
+      `this turn has been running for ${elapsed} minutes, over the budget of ${limit}.`,
+    )
+  }
+
+  /**
+   * A budget stops the call like level 2 does, and spends one unit of the
+   * restart budget that the loop levels spend. Once that budget is used up the
+   * call stops the turn instead.
+   */
+  private budgetBlock(
+    session: Session,
+    kind: BudgetKind,
+    limit: number,
+    observed: number,
+    slate: string[],
+    reason: string,
+  ): Verdict {
+    const level: Level = session.relaunches < this.maxRelaunches ? 2 : 4
+    if (level === 2) {
+      session.relaunches += 1
+      this.restartWindow(session, kind)
+    }
+    return {
+      kind: "block",
+      level,
+      message: this.budgetMessage(level, reason, slate),
+      slate,
+      period: 0,
+      attempt: 0,
+      budget: { kind, limit, observed },
+    }
+  }
+
+  /** After an intervention the budget starts over, so the model gets one more window of the same size. */
+  private restartWindow(session: Session, kind: BudgetKind): void {
+    if (kind === "failures") {
+      this.clearFailures(session)
+      return
+    }
+    if (kind === "tokens") {
+      session.tokenBaseline = session.tokens
+      return
+    }
+    session.turnStartedAt = this.now()
+  }
+
+  private budgetMessage(level: Level, reason: string, slate: string[]): string {
+    const tried = slate.length > 0 ? ["Already tried:", ...slate].join("\n") + "\n" : ""
+    if (level === 2) {
+      return (
+        `loop-unblock blocked this call: ${reason}\n` +
+        `${tried}` +
+        `Do not keep going.\n` +
+        `${BREAK_MENU}`
+      )
+    }
+    return (
+      `loop-unblock stopped this turn: ${reason} and the automatic restarts are used up. Do not keep going.\n` +
+      `${tried}` +
+      `State what you need from the user: the goal, what you already tried, and one short question. Then wait.`
+    )
+  }
+
+  private message(level: Level, cycle: Cycle, slate: string[], attempt: number): string {
+    const shape = cycle.period === 1 ? "this exact call" : `a cycle of ${cycle.period} calls`
+    const tried = ["Already tried:", ...slate].join("\n")
+    const offending = cycle.entries[0]?.label ?? shape
+    if (level === 1) {
+      return (
+        `loop-unblock blocked this call: you already ran ${offending} with the same input and got the same result, ` +
+        `and you are making no progress. Use the result you already have, or take a different next step.`
+      )
+    }
+    if (level === 2) {
+      return (
+        `loop-unblock blocked this call: you have repeated ${shape} ${attempt} times with identical results.\n` +
+        `${tried}\n` +
+        `${BREAK_MENU}`
+      )
+    }
+    if (level === 3) {
+      return (
+        `loop-unblock stopped this turn: you have repeated ${shape} ${attempt} times with identical results.\n` +
+        `${tried}\n` +
+        `The turn is aborted and restarted from step 1 with the list above.`
+      )
+    }
+    return (
+      `loop-unblock stopped this turn: you have repeated ${shape} ${attempt} times with identical results, ` +
+      `and the automatic restarts are used up. Do not run it again.\n` +
+      `${tried}\n` +
+      `State what you need from the user: the goal, what you already tried, and one short question. Then wait.`
+    )
+  }
+}

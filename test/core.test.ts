@@ -1,0 +1,289 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { LoopUnblock, RELAUNCH_MARKER, resultText } from "../src/loop-unblock.ts"
+
+function engine() {
+  return new LoopUnblock()
+}
+
+function call(tool: string, input: unknown = {}) {
+  return { tool, input }
+}
+
+test("a repeated call is blocked, then escalated from level 1 to level 4", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+
+  const first = unblock.before("s1", bash)
+  assert.equal(first.kind, "block")
+  assert.equal(first.kind === "block" ? first.level : 0, 1)
+  assert.match(first.kind === "block" ? first.message : "", /use the result you already have/i)
+
+  const second = unblock.before("s1", bash)
+  assert.equal(second.kind === "block" ? second.level : 0, 2)
+  assert.match(second.kind === "block" ? second.message : "", /use a different tool/)
+  assert.match(second.kind === "block" ? second.message : "", /Already tried:/)
+
+  const third = unblock.before("s1", bash)
+  assert.equal(third.kind === "block" ? third.level : 0, 3)
+  assert.match(third.kind === "block" ? third.message : "", /stopped this turn/)
+
+  const fourth = unblock.before("s1", bash)
+  assert.equal(fourth.kind === "block" ? fourth.level : 0, 4)
+  assert.match(fourth.kind === "block" ? fourth.message : "", /what you need from the user/i)
+})
+
+test("a call whose result changes is not a loop", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "cat log.txt" })
+
+  for (let i = 0; i < 8; i++) {
+    unblock.after("s1", bash, "line " + i)
+    assert.equal(unblock.before("s1", bash).kind, "allow")
+  }
+})
+
+test("an A, B, A, B cycle is detected with period 2", () => {
+  const unblock = engine()
+  const a = call("read", { filePath: "a.ts" })
+  const b = call("read", { filePath: "b.ts" })
+
+  unblock.after("s1", a, "A")
+  unblock.after("s1", b, "B")
+  unblock.after("s1", a, "A")
+  unblock.after("s1", b, "B")
+
+  const verdict = unblock.before("s1", a)
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.period : 0, 2)
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 1)
+  assert.deepEqual(verdict.kind === "block" ? verdict.slate : [], ["- read a.ts > A (2x)", "- read b.ts > B (2x)"])
+})
+
+test("an A, B, C, A, B, C cycle is detected with period 3", () => {
+  const unblock = engine()
+  const a = call("read", { filePath: "a.ts" })
+  const b = call("read", { filePath: "b.ts" })
+  const c = call("read", { filePath: "c.ts" })
+
+  unblock.after("s1", a, "A")
+  unblock.after("s1", b, "B")
+  unblock.after("s1", c, "C")
+  unblock.after("s1", a, "A")
+  unblock.after("s1", b, "B")
+  unblock.after("s1", c, "C")
+
+  const verdict = unblock.before("s1", a)
+  assert.equal(verdict.kind === "block" ? verdict.period : 0, 3)
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 1)
+})
+
+test("a cycle whose results differ is not a loop", () => {
+  const unblock = engine()
+  const a = call("read", { filePath: "a.ts" })
+  const b = call("read", { filePath: "b.ts" })
+
+  unblock.after("s1", a, "A")
+  unblock.after("s1", b, "B")
+  unblock.after("s1", a, "A changed")
+  unblock.after("s1", b, "B")
+
+  assert.equal(unblock.before("s1", a).kind, "allow")
+})
+
+test("sleep, watch and tail -f are never blocked", () => {
+  const unblock = engine()
+  for (const command of ["sleep 5", "watch -n1 ls", "tail -f log.txt"]) {
+    const bash = call("bash", { command })
+    for (let i = 0; i < 5; i++) {
+      unblock.after("s1", bash, "same output")
+      assert.equal(unblock.before("s1", bash).kind, "allow", command)
+    }
+  }
+})
+
+test("a file edit resets the journal", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+  const edit = call("edit", { filePath: "a.ts", oldString: "x", newString: "y" })
+
+  unblock.after("s1", bash, "FAIL")
+  unblock.after("s1", bash, "FAIL")
+  assert.equal(unblock.before("s1", bash).kind, "block")
+
+  unblock.after("s1", edit, "ok")
+  assert.equal(unblock.before("s1", bash).kind, "allow")
+
+  unblock.after("s1", bash, "FAIL")
+  assert.equal(unblock.before("s1", bash).kind, "allow")
+})
+
+test("the restart budget is two per user message", () => {
+  const unblock = engine()
+
+  const loop = (tool: string) => {
+    const bash = call("bash", { command: tool })
+    unblock.after("s1", bash, "FAIL")
+    unblock.after("s1", bash, "FAIL")
+    const levels = [
+      unblock.before("s1", bash),
+      unblock.before("s1", bash),
+      unblock.before("s1", bash),
+    ]
+    return levels.map((verdict) => (verdict.kind === "block" ? verdict.level : 0))
+  }
+
+  assert.deepEqual(loop("first"), [1, 2, 3])
+  assert.equal(unblock.relaunchCount("s1"), 1)
+  assert.ok(unblock.takeRelaunch("s1"))
+
+  assert.deepEqual(loop("second"), [1, 2, 3])
+  assert.equal(unblock.relaunchCount("s1"), 2)
+  assert.ok(unblock.takeRelaunch("s1"))
+
+  assert.deepEqual(loop("third"), [1, 2, 4])
+  assert.equal(unblock.relaunchCount("s1"), 2)
+  assert.equal(unblock.takeRelaunch("s1"), undefined)
+})
+
+test("a new user message gives the restart budget back", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.after("s1", bash, "FAIL")
+  unblock.after("s1", bash, "FAIL")
+  unblock.before("s1", bash)
+  unblock.before("s1", bash)
+  unblock.before("s1", bash)
+  assert.equal(unblock.relaunchCount("s1"), 1)
+
+  unblock.noteUserMessage("s1", "fix the failing test")
+  assert.equal(unblock.relaunchCount("s1"), 0)
+
+  unblock.before("s1", bash)
+  const after = unblock.before("s1", bash)
+  assert.equal(after.kind === "block" ? after.level : 0, 2)
+})
+
+test("the restart prompt carries the goal, the slate and step 1", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.noteUserMessage("s1", "make the test suite green")
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+  unblock.before("s1", bash)
+  unblock.before("s1", bash)
+  unblock.before("s1", bash)
+
+  const relaunch = unblock.takeRelaunch("s1")
+  assert.ok(relaunch)
+  assert.match(relaunch.text, new RegExp(RELAUNCH_MARKER))
+  assert.match(relaunch.text, /Goal: make the test suite green/)
+  assert.match(relaunch.text, /npm test/)
+  assert.match(relaunch.text, /FAIL: 2 tests failed/)
+  assert.match(relaunch.text, /step 1/)
+  assert.match(relaunch.text, /different tool/)
+})
+
+test("sessions are tracked separately", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.after("a", bash, "FAIL")
+  unblock.after("a", bash, "FAIL")
+  assert.equal(unblock.before("a", bash).kind, "block")
+  assert.equal(unblock.before("b", bash).kind, "allow")
+})
+
+test("different arguments are a different call, a reworded description is the same call", () => {
+  const unblock = engine()
+  unblock.after("s1", call("bash", { command: "ls", description: "List files" }), "a")
+  unblock.after("s1", call("bash", { command: "ls", description: "Show the files", timeout: 5000 }), "a")
+  assert.equal(unblock.before("s1", call("bash", { command: "ls", description: "Again" })).kind, "block")
+  assert.equal(unblock.before("s1", call("bash", { command: "ls -la" })).kind, "allow")
+})
+
+test("results that differ only in their timings are the same result", () => {
+  const unblock = engine()
+  const shell = call("bash", { command: "echo probe" })
+  const result = (wallTimeSeconds: number) => ({
+    output: { exitCode: 0, wallTimeSeconds, output: "probe\n" },
+    content: [{ type: "text", text: "probe\n" }],
+    metadata: { status: "completed", truncated: false, exit: 0 },
+  })
+
+  assert.equal(resultText(result(0.001)), resultText(result(0)))
+  assert.equal(resultText(result(0.001)), "probe\n")
+
+  unblock.after("s1", shell, result(0.001))
+  unblock.after("s1", shell, result(0))
+
+  const third = unblock.before("s1", shell)
+  assert.equal(third.kind, "block")
+  assert.equal(third.kind === "block" ? third.level : 0, 1)
+})
+
+test("the same output in a different shape is the same result", () => {
+  const unblock = engine()
+  const shell = call("bash", { command: "echo probe" })
+
+  assert.equal(
+    resultText({ output: "probe\n" }),
+    resultText({ content: [{ type: "text", text: "probe\n" }] }),
+  )
+  assert.equal(
+    resultText({ output: { exitCode: 0, wallTimeSeconds: 0.001, output: "probe\n" } }),
+    resultText({ output: { output: "probe\n", wallTimeSeconds: 7, exitCode: 0 } }),
+  )
+  assert.equal(
+    resultText({ content: [{ type: "text", text: "probe\n" }] }),
+    resultText({ content: [{ text: "probe\n", type: "text" }] }),
+  )
+
+  unblock.after("s1", shell, {
+    output: { exitCode: 0, wallTimeSeconds: 0.001, output: "probe\n" },
+    content: [{ type: "text", text: "probe\n" }],
+    metadata: { status: "completed", truncated: false, exit: 0 },
+  })
+  unblock.after("s1", shell, {
+    metadata: { status: "completed", truncated: false, exit: 0 },
+    content: [{ text: "probe\n", type: "text" }],
+    output: { output: "probe\n", wallTimeSeconds: 2.5, exitCode: 0 },
+  })
+
+  const third = unblock.before("s1", shell)
+  assert.equal(third.kind, "block")
+  assert.equal(third.kind === "block" ? third.level : 0, 1)
+})
+
+test("a result whose output changed is still not a loop", () => {
+  const unblock = engine()
+  const shell = call("bash", { command: "cat log.txt" })
+
+  unblock.after("s1", shell, {
+    output: { exitCode: 0, wallTimeSeconds: 0.001, output: "line 1\n" },
+    content: [{ type: "text", text: "line 1\n" }],
+  })
+  unblock.after("s1", shell, {
+    output: { exitCode: 0, wallTimeSeconds: 0.002, output: "line 2\n" },
+    content: [{ type: "text", text: "line 2\n" }],
+  })
+
+  assert.equal(unblock.before("s1", shell).kind, "allow")
+})
+
+test("a result that points at itself does not hang the hash", () => {
+  const unblock = engine()
+  const shell = call("bash", { command: "echo probe" })
+  const result: Record<string, unknown> = { output: "probe\n" }
+  result.self = result
+
+  unblock.after("s1", shell, result)
+  unblock.after("s1", shell, result)
+
+  assert.equal(unblock.before("s1", shell).kind, "block")
+})

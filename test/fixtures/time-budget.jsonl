@@ -1,0 +1,4 @@
+{"type":"user","sessionID":"s1","text":"watch the deployment","ts":1700000000000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm run deploy:status"},"ts":1700000001000}
+{"type":"after","sessionID":"s1","tool":"bash","input":{"command":"npm run deploy:status"},"result":"deploying","ts":1700000002000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm run deploy:logs"},"ts":1700000601000}

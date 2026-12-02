@@ -1,0 +1,7 @@
+{"type":"user","sessionID":"s1","text":"make the test suite green","ts":1700000000000}
+{"type":"after","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"result":"FAIL: 2 tests failed","ts":1700000001000}
+{"type":"after","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"result":"FAIL: 2 tests failed","ts":1700000002000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"ts":1700000003000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"ts":1700000004000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"ts":1700000005000}
+{"type":"before","sessionID":"s1","tool":"bash","input":{"command":"npm test"},"ts":1700000006000}

@@ -1,0 +1,5 @@
+{"type":"user","sessionID":"s1","text":"summarize the repository","ts":1700000000000}
+{"type":"before","sessionID":"s1","tool":"read","input":{"filePath":"a.ts"},"ts":1700000001000}
+{"type":"after","sessionID":"s1","tool":"read","input":{"filePath":"a.ts"},"result":"export const a = 1","ts":1700000002000}
+{"type":"usage","sessionID":"s1","tokens":{"input":1000,"output":2000,"reasoning":0,"cache":{"read":0,"write":0}},"ts":1700000003000}
+{"type":"before","sessionID":"s1","tool":"read","input":{"filePath":"b.ts"},"ts":1700000004000}

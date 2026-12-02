@@ -1,0 +1,85 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import LoopUnblockV1 from "../src/v1.ts"
+
+type Hook = (...args: never[]) => Promise<void> | void
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+async function host() {
+  const hooks: Record<string, Hook> = {}
+  const aborts: string[] = []
+  const prompts: { id: string; text: string }[] = []
+
+  const client = {
+    session: {
+      abort: async ({ path }: { path: { id: string } }) => void aborts.push(path.id),
+      promptAsync: async ({ path, body }: { path: { id: string }; body: { parts: { text?: string }[] } }) => {
+        prompts.push({ id: path.id, text: body.parts.map((part) => part.text ?? "").join("") })
+      },
+      prompt: async ({ path, body }: { path: { id: string }; body: { parts: { text?: string }[] } }) => {
+        prompts.push({ id: path.id, text: body.parts.map((part) => part.text ?? "").join("") })
+      },
+    },
+  }
+
+  const hooksObject = await LoopUnblockV1({ client } as never)
+  for (const [name, callback] of Object.entries(hooksObject)) {
+    if (typeof callback === "function") hooks[name] = callback as Hook
+  }
+
+  let id = 0
+  async function run(tool: string, args: unknown, result = "same output", sessionID = "s1") {
+    const event = { tool, sessionID, callID: "call" + ++id }
+    try {
+      await hooks["tool.execute.before"]!(event as never, { args } as never)
+    } catch (error) {
+      return "BLOCKED: " + (error as Error).message
+    }
+    await hooks["tool.execute.after"]!({ ...event, args } as never, { title: tool, output: result, metadata: {} } as never)
+    return "ran"
+  }
+
+  async function userMessage(text: string, sessionID = "s1") {
+    await hooks["chat.message"]!(
+      { sessionID } as never,
+      { message: { id: "m1" }, parts: [{ id: "p1", type: "text", text }] } as never,
+    )
+  }
+
+  async function idle(sessionID = "s1") {
+    await hooks["event"]!({ event: { type: "session.idle", properties: { sessionID } } } as never)
+  }
+
+  return { run, userMessage, idle, aborts, prompts }
+}
+
+test("the 1.x adapter blocks a repeated call and restarts the session at idle", async () => {
+  const { run, userMessage, idle, aborts, prompts } = await host()
+  await userMessage("make the test suite green")
+
+  assert.equal(await run("bash", { command: "npm test" }), "ran")
+  assert.equal(await run("bash", { command: "npm test" }), "ran")
+  assert.match(await run("bash", { command: "npm test" }), /^BLOCKED: loop-unblock blocked this call/)
+  assert.match(await run("bash", { command: "npm test" }), /use a different tool/)
+  const third = await run("bash", { command: "npm test" })
+  assert.match(third, /stopped this turn/)
+  await tick()
+
+  assert.deepEqual(aborts, ["s1"])
+  assert.equal(prompts.length, 0)
+
+  await idle()
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0]?.id, "s1")
+  assert.match(prompts[0]?.text ?? "", /\[loop-unblock\]/)
+  assert.match(prompts[0]?.text ?? "", /Goal: make the test suite green/)
+  assert.match(prompts[0]?.text ?? "", /step 1/)
+})
+
+test("the 1.x adapter never blocks sleep, watch or tail -f", async () => {
+  const { run } = await host()
+  for (const command of ["sleep 5", "watch -n1 ls", "tail -f log.txt"]) {
+    for (let i = 0; i < 5; i++) assert.equal(await run("bash", { command }), "ran", command)
+  }
+})
