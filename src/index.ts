@@ -3,10 +3,10 @@
  *
  * Wires the detection core to the 2.x plugin API: `tool.hook` for the calls,
  * `session.interrupt` to abort a turn, `session.prompt` to restart it and the
- * `session.idle` event to know when the session is ready for that restart.
- * The `session.usage.updated` event carries the token counts of a session.
- * The `session.reasoning.delta` event carries the thinking of the model: a
- * repeated reasoning is steered with `session.synthetic`, and the
+ * events of the end of a turn to know when the session is ready for that
+ * restart. The `session.usage.updated` event carries the token counts of a
+ * session. The `session.reasoning.delta` event carries the thinking of the
+ * model: a repeated reasoning is steered with `session.synthetic`, and the
  * `session.context` hook prunes the repeated output of the context.
  */
 import type { Plugin } from "@opencode/plugin"
@@ -35,12 +35,16 @@ const plugin: Plugin.Plugin = {
     const handled = new Map<string, number>()
 
     await ctx.tool.hook("execute.before", async (event) => {
-      const verdict = engine.before(event.sessionID, { tool: event.tool, input: event.input })
+      const verdict = engine.before(
+        event.sessionID,
+        { tool: event.tool, input: event.input },
+        event.id,
+      )
       if (verdict.kind === "allow") return
-      if (verdict.level === 3) {
+      if (verdict.kind === "block" && verdict.level === 3) {
         await saveState(ctx, engine, directory, event.sessionID)
         setTimeout(() => void restart(ctx, engine, directory, event.sessionID, handled, event.agent), 0)
-      } else if (verdict.level === 4) {
+      } else if (verdict.kind === "block" && verdict.level === 4) {
         setTimeout(() => void abortTurn(ctx, event.sessionID), 0)
       }
       throw new Error(verdict.message)
@@ -54,6 +58,7 @@ const plugin: Plugin.Plugin = {
         { tool: event.tool, input: event.input },
         result,
         failed ? "error" : "completed",
+        event.id,
       )
     })
 
@@ -75,9 +80,25 @@ const plugin: Plugin.Plugin = {
       })
     }
 
+    await ctx.session.hook("compaction", async (event) => {
+      const tried = engine.triedText(event.sessionID)
+      if (!tried) return
+      event.system.push({ type: "text", text: `loop-unblock - already tried, do not repeat:\n${tried}` })
+    })
+
     void (async () => {
       const events = ctx.event.subscribe({
-        types: ["session.idle", "session.usage.updated", "session.reasoning.delta"],
+        // The end of a turn is the idle signal of OpenCode 2.x: `session.idle`
+        // is not published by 2.4.2 any more, and the `experimental.idle` hook
+        // does not run after an interruption.
+        types: [
+          "session.idle",
+          "session.execution.succeeded",
+          "session.execution.failed",
+          "session.execution.interrupted",
+          "session.usage.updated",
+          "session.reasoning.delta",
+        ],
         signal: abort.signal,
       })
       for await (const event of events) {
@@ -102,6 +123,7 @@ const plugin: Plugin.Plugin = {
         }
         const sessionID = event.data?.sessionID
         if (!sessionID) continue
+        engine.noteIdle(sessionID)
         await performRestart(ctx, engine, directory, sessionID, handled)
       }
     })()
@@ -199,6 +221,7 @@ async function performRestart(
   handled: Map<string, number>,
   agent?: string,
 ): Promise<void> {
+  engine.clearLiveCalls(sessionID)
   const plan = await planRestart(ctx, engine, directory, sessionID)
   if (!plan) return
   if (!claim(handled, sessionID, plan.stamp)) return

@@ -29,6 +29,16 @@ async function host() {
   }
 
   let id = 0
+  async function start(tool: string, args: unknown, sessionID = "s1") {
+    const event = { tool, sessionID, callID: "call" + ++id }
+    try {
+      await hooks["tool.execute.before"]!(event as never, { args } as never)
+    } catch (error) {
+      return "BLOCKED: " + (error as Error).message
+    }
+    return "ran"
+  }
+
   async function run(tool: string, args: unknown, result = "same output", sessionID = "s1") {
     const event = { tool, sessionID, callID: "call" + ++id }
     try {
@@ -51,7 +61,7 @@ async function host() {
     await hooks["event"]!({ event: { type: "session.idle", properties: { sessionID } } } as never)
   }
 
-  return { run, userMessage, idle, aborts, prompts }
+  return { run, start, hooks, userMessage, idle, aborts, prompts }
 }
 
 test("the 1.x adapter blocks a repeated call and restarts the session at idle", async () => {
@@ -61,7 +71,7 @@ test("the 1.x adapter blocks a repeated call and restarts the session at idle", 
   assert.equal(await run("bash", { command: "npm test" }), "ran")
   assert.equal(await run("bash", { command: "npm test" }), "ran")
   assert.match(await run("bash", { command: "npm test" }), /^BLOCKED: loop-unblock blocked this call/)
-  assert.match(await run("bash", { command: "npm test" }), /use a different tool/)
+  assert.match(await run("bash", { command: "npm test" }), /todowrite/)
   const third = await run("bash", { command: "npm test" })
   assert.match(third, /stopped this turn/)
   await tick()
@@ -82,4 +92,22 @@ test("the 1.x adapter never blocks sleep, watch or tail -f", async () => {
   for (const command of ["sleep 5", "watch -n1 ls", "tail -f log.txt"]) {
     for (let i = 0; i < 5; i++) assert.equal(await run("bash", { command }), "ran", command)
   }
+})
+
+test("the 1.x adapter counts a call that is still running as a repetition", async () => {
+  const { start } = await host()
+  assert.equal(await start("bash", { command: "npm test" }), "ran")
+  assert.match(await start("bash", { command: "npm test" }), /^BLOCKED/)
+})
+
+test("the 1.x adapter keeps the slate of the loop in a compaction", async () => {
+  const { run, hooks } = await host()
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+
+  const output = { context: [] as string[] }
+  await hooks["experimental.session.compacting"]!({ sessionID: "s1" } as never, output as never)
+  assert.match(output.context[0] ?? "", /already tried/)
+  assert.match(output.context[0] ?? "", /npm test/)
 })

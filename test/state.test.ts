@@ -41,10 +41,14 @@ async function host(options: Record<string, unknown> = {}, directory?: string, h
       },
     },
     event: {
-      subscribe: () => ({
+      subscribe: (options?: { types?: string[] }) => ({
         async *[Symbol.asyncIterator]() {
           for (;;) {
-            while (queue.length) yield queue.shift()
+            while (queue.length) {
+              const event = queue.shift() as { type: string }
+              if (options?.types && !options.types.includes(event.type)) continue
+              yield event
+            }
             await new Promise<void>((resolve) => {
               wake = resolve
             })
@@ -74,7 +78,7 @@ async function host(options: Record<string, unknown> = {}, directory?: string, h
   }
 
   async function idle(sessionID = "s1") {
-    queue.push({ id: "e1", created: 0, type: "session.idle", data: { sessionID } })
+    queue.push({ id: "e1", created: 0, type: "session.execution.succeeded", data: { sessionID } })
     wake?.()
     await tick()
   }

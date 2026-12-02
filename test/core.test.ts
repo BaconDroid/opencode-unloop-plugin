@@ -24,7 +24,8 @@ test("a repeated call is blocked, then escalated from level 1 to level 4", () =>
 
   const second = unblock.before("s1", bash)
   assert.equal(second.kind === "block" ? second.level : 0, 2)
-  assert.match(second.kind === "block" ? second.message : "", /use a different tool/)
+  assert.match(second.kind === "block" ? second.message : "", /todowrite/)
+  assert.match(second.kind === "block" ? second.message : "", /one tool call at a time/)
   assert.match(second.kind === "block" ? second.message : "", /Already tried:/)
 
   const third = unblock.before("s1", bash)
@@ -186,7 +187,8 @@ test("the restart prompt carries the goal, the slate and step 1", () => {
   assert.match(relaunch.text, /npm test/)
   assert.match(relaunch.text, /FAIL: 2 tests failed/)
   assert.match(relaunch.text, /step 1/)
-  assert.match(relaunch.text, /different tool/)
+  assert.match(relaunch.text, /todowrite/)
+  assert.match(relaunch.text, /one tool call at a time/)
 })
 
 test("sessions are tracked separately", () => {

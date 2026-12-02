@@ -79,7 +79,7 @@ test("the 2.x adapter counts a failed tool result towards the failure budget", a
 
   const blocked = await run("bash", { command: "npm run lint" }, "error")
   assert.match(blocked, /^BLOCKED: loop-unblock blocked this call/)
-  assert.match(blocked, /use a different tool/)
+  assert.match(blocked, /todowrite/)
   assert.match(blocked, /npm run build/)
 })
 
@@ -162,7 +162,7 @@ test("the 1.x adapter counts a failed tool part towards the failure budget", asy
 
   const blocked = await run("bash", { command: "npm run lint" })
   assert.match(blocked, /^BLOCKED: loop-unblock blocked this call/)
-  assert.match(blocked, /use a different tool/)
+  assert.match(blocked, /todowrite/)
 })
 
 test("the 1.x adapter ends the streak of failures on a tool part that succeeded", async () => {

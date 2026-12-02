@@ -35,6 +35,14 @@ export type BudgetKind = "failures" | "tokens" | "time"
 export type Verdict =
   | { kind: "allow" }
   | {
+      /**
+       * The call was refused because serial mode is on. This is not a
+       * repetition: it does not count as a strike.
+       */
+      kind: "serial"
+      message: string
+    }
+  | {
       kind: "block"
       level: Level
       /** The text the model sees as the tool error. */
@@ -130,6 +138,14 @@ type Cycle = {
   entries: Entry[]
 }
 
+/** A tool call that is running right now. */
+type Live = {
+  sessionID: string
+  sig: string
+  label: string
+  ts: number
+}
+
 export type Pending = {
   goal?: string
   slate: string[]
@@ -175,6 +191,8 @@ type Session = {
   poison: PoisonMark[]
   /** The last stamp of a restart of this session. */
   stamp: number
+  /** One tool call at a time, until the model shows progress again. */
+  serial: boolean
 }
 
 const DEFAULT_WINDOW = 30
@@ -199,6 +217,9 @@ const FINGERPRINT_CHARS = 64
 
 /** How deep the walk over a result goes, so a cyclic result cannot loop forever. */
 const MAX_DEPTH = 8
+
+/** How long a call that never reported back is remembered, in milliseconds. */
+const LIVE_TTL_MS = 10 * 60_000
 
 const IGNORED_FIELDS = new Set(["description", "timeout", "title", "reason"])
 
@@ -495,26 +516,39 @@ export function prunePoisonedText(messages: unknown[], marks: PoisonMark[], mark
 /** The prompt the plugin injects to restart a stuck task. */
 export function relaunchText(pending: Pending): string {
   return [
-    `${RELAUNCH_MARKER} Restart the task from step 1: the last turn repeated the same calls with identical results and made no progress.`,
+    `${RELAUNCH_MARKER} Your previous approach was looping. Drop it.`,
     "",
     `Goal: ${pending.goal ?? "(the goal of the current user message)"}`,
     "",
     "Already tried (same calls, same results):",
     ...pending.slate,
     "",
-    "Start over from step 1 with the goal above. Do not repeat the calls above. If they fail again, use a different tool, use different arguments, or stop and ask the user.",
+    "Do not repeat the calls above. " + RELAUNCH_STEPS + " " + ONE_AT_A_TIME + " " + HELP_TAIL,
   ].join("\n")
 }
 
-const BREAK_MENU = [
-  "Break the loop. Pick one:",
-  "- use a different tool,",
-  "- run the same tool with different arguments,",
-  "- stop and tell the user what you are stuck on, and ask for guidance.",
-].join("\n")
+/** The steps the model writes down when it keeps running into the same result. */
+const PLAN_STEPS =
+  "Now: write 3-5 small steps with todowrite, do them one at a time, check each result before the next step. " +
+  "Do ONLY step 1, mark it done and check the result before step 2. " +
+  "If a step needs this call, change the input or use another tool."
+
+/** The same steps, for the restart of a turn that was stopped. */
+const RELAUNCH_STEPS =
+  "Split the goal into 3-5 small steps with todowrite, then do them one by one, starting with step 1."
+
+const ONE_AT_A_TIME =
+  "Work one step and one tool call at a time: no parallel tool calls, no background tasks. " +
+  "Check each result before starting the next step."
+
+const HELP_TAIL = "If you are truly blocked, say exactly what you need from the user."
+
+const SERIAL_MESSAGE =
+  "loop-unblock: serial mode. Run ONE tool call at a time and wait for its result before the next."
 
 export class LoopUnblock {
   private readonly sessions = new Map<string, Session>()
+  private readonly live = new Map<string, Live>()
   private readonly maxRelaunches: number
   private readonly maxSessions: number
   private readonly window: number
@@ -565,6 +599,7 @@ export class LoopUnblock {
         lastRestartAt: -1,
         poison: [],
         stamp: 0,
+        serial: false,
       }
       this.sessions.set(sessionID, session)
       if (this.sessions.size > this.maxSessions) this.sessions.delete(this.sessions.keys().next().value!)
@@ -577,44 +612,36 @@ export class LoopUnblock {
   }
 
   /** `allow` lets the call run, `block` refuses it and hands the model a message. */
-  before(sessionID: string, call: ToolCall): Verdict {
+  before(sessionID: string, call: ToolCall, callID?: string): Verdict {
     if (isExempt(call)) return { kind: "allow" }
     const session = this.session(sessionID)
     const sig = signature(call)
+    const calls = this.running(sessionID)
+    if (session.serial && calls.length > 0) {
+      return { kind: "serial", message: SERIAL_MESSAGE }
+    }
+    const duplicate = calls.find((live) => live.sig === sig)
+    if (duplicate) {
+      return this.duplicateVerdict(session, sig, call.tool, duplicate.label)
+    }
     const cycle = findCycle(session.journal, sig)
     if (cycle) {
-      const key = cycleKey(cycle)
-      const attempt = (session.attempts.get(key) ?? 0) + 1
-      session.attempts.set(key, attempt)
-
-      const slate = slateFor(session.journal, cycle)
-      session.slate = slate
-      let level = this.level(attempt, session.relaunches)
-      if (level === 3 && this.steeredRecently(session)) {
-        // A steer just happened: blocking the call is enough, a restart in the
-        // same breath would fight the steer.
-        level = 2
-      }
-      if (level === 3) {
-        session.relaunches += 1
-        session.pending = { goal: session.goal, slate, updatedAt: this.stamp(session) }
-        session.lastRestartAt = this.now()
-      }
-      if (attempt >= 3) this.markPoison(session, cycle)
-      return {
-        kind: "block",
-        level,
-        message: this.message(level, cycle, slate, attempt),
-        slate,
-        period: cycle.period,
-        attempt,
-      }
+      return this.cycleVerdict(session, cycle)
     }
-    return this.budgetVerdict(session)
+    const verdict = this.budgetVerdict(session)
+    if (verdict.kind === "allow") this.track(sessionID, callID, sig, call)
+    return verdict
   }
 
   /** Records a call that ran. A file edit starts the journal over. */
-  after(sessionID: string, call: ToolCall, result: unknown, status: ResultStatus = "unknown"): void {
+  after(
+    sessionID: string,
+    call: ToolCall,
+    result: unknown,
+    status: ResultStatus = "unknown",
+    callID?: string,
+  ): void {
+    if (callID) this.live.delete(callID)
     if (isExempt(call)) return
     const session = this.session(sessionID)
     if (isEdit(call)) {
@@ -622,6 +649,7 @@ export class LoopUnblock {
       session.attempts.clear()
       session.consecutiveFailures = 0
       session.failures = []
+      session.serial = false
       return
     }
     const entry = entryOf(call, result)
@@ -630,6 +658,7 @@ export class LoopUnblock {
     if (status === "error") this.pushFailure(session, entry)
     else if (status === "completed") this.clearFailures(session)
   }
+
   /** A new user message: the budget of automatic restarts and the levels start over. */
   noteUserMessage(sessionID: string, goal?: string): void {
     const session = this.session(sessionID)
@@ -641,7 +670,24 @@ export class LoopUnblock {
     session.tokenBaseline = session.tokens
     session.interventions = 0
     session.reasoning = { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [] }
+    session.serial = false
+    this.clearLive(sessionID)
     if (goal) session.goal = truncate(goal, 500)
+  }
+
+  /** The session is idle: the calls left behind by an aborted turn are gone. */
+  noteIdle(sessionID: string): void {
+    this.clearLiveCalls(sessionID)
+  }
+
+  /**
+   * The calls of the turn that just ended are gone. An aborted turn leaves its
+   * calls behind and they must not block the turn that starts now. The loop
+   * counters and the serial mode keep their meaning: a restart is not a user
+   * message.
+   */
+  clearLiveCalls(sessionID: string): void {
+    this.clearLive(sessionID)
   }
 
   /** The token totals the host reports for a session: they add up over the session. */
@@ -696,6 +742,11 @@ export class LoopUnblock {
       relaunches: session.relaunches,
       updatedAt: session.pending?.updatedAt ?? this.now(),
     }
+  }
+
+  /** What has been tried, as text: the slate that survives a compaction. */
+  triedText(sessionID: string): string {
+    return this.sessions.get(sessionID)?.slate.join("\n") ?? ""
   }
 
   /**
@@ -784,6 +835,84 @@ export class LoopUnblock {
     if (attempt === 3) return relaunches < this.maxRelaunches ? 3 : 4
     if (attempt === 2) return 2
     return 1
+  }
+
+  private running(sessionID: string): Live[] {
+    const now = this.now()
+    for (const [id, live] of this.live) {
+      if (now - live.ts > LIVE_TTL_MS) this.live.delete(id)
+    }
+    const calls: Live[] = []
+    for (const live of this.live.values()) {
+      if (live.sessionID === sessionID) calls.push(live)
+    }
+    return calls
+  }
+
+  private track(sessionID: string, callID: string | undefined, sig: string, call: ToolCall): void {
+    if (!callID) return
+    this.live.set(callID, { sessionID, sig, label: describe(call), ts: this.now() })
+  }
+
+  private clearLive(sessionID: string): void {
+    for (const [id, live] of this.live) {
+      if (live.sessionID === sessionID) this.live.delete(id)
+    }
+  }
+
+  private cycleVerdict(session: Session, cycle: Cycle): Verdict {
+    const attempt = this.bump(session, cycleKey(cycle))
+    return this.block(session, attempt, slateFor(session.journal, cycle), cycle, false)
+  }
+
+  private duplicateVerdict(session: Session, sig: string, tool: string, label: string): Verdict {
+    const cycle = findCycle(session.journal, sig)
+    const attempt = this.bump(session, cycle ? cycleKey(cycle) : "running:" + sig)
+    const slate = cycle
+      ? slateFor(session.journal, cycle)
+      : [`- ${label} > this exact call is already running (${attempt}x)`]
+    const shape: Cycle = cycle ?? {
+      period: 1,
+      entries: [{ tool, sig, result: "", label, summary: "(running now)", head: "" }],
+    }
+    return this.block(session, attempt, slate, shape, true)
+  }
+
+  private bump(session: Session, key: string): number {
+    const attempt = (session.attempts.get(key) ?? 0) + 1
+    session.attempts.set(key, attempt)
+    return attempt
+  }
+
+  private block(
+    session: Session,
+    attempt: number,
+    slate: string[],
+    cycle: Cycle,
+    stillRunning: boolean,
+  ): Verdict {
+    session.slate = slate
+    let level = this.level(attempt, session.relaunches)
+    if (level === 3 && this.steeredRecently(session)) {
+      // A steer just happened: blocking the call is enough, a restart in the
+      // same breath would fight the steer.
+      level = 2
+    }
+    if (level === 3) {
+      session.relaunches += 1
+      session.pending = { goal: session.goal, slate, updatedAt: this.stamp(session) }
+      session.lastRestartAt = this.now()
+    }
+    if (level >= 2) session.serial = true
+    if (attempt >= 3) this.markPoison(session, cycle)
+    return {
+      kind: "block",
+      level,
+      message: this.message(level, cycle, slate, attempt, stillRunning),
+      slate,
+      period: cycle.period,
+      attempt,
+    }
   }
 
   private steeredRecently(session: Session): boolean {
@@ -912,8 +1041,7 @@ export class LoopUnblock {
       return (
         `loop-unblock blocked this call: ${reason}\n` +
         `${tried}` +
-        `Do not keep going.\n` +
-        `${BREAK_MENU}`
+        `${PLAN_STEPS} ${ONE_AT_A_TIME} ${HELP_TAIL}`
       )
     }
     return (
@@ -923,11 +1051,26 @@ export class LoopUnblock {
     )
   }
 
-  private message(level: Level, cycle: Cycle, slate: string[], attempt: number): string {
+  private message(
+    level: Level,
+    cycle: Cycle,
+    slate: string[],
+    attempt: number,
+    stillRunning = false,
+  ): string {
     const shape = cycle.period === 1 ? "this exact call" : `a cycle of ${cycle.period} calls`
     const tried = ["Already tried:", ...slate].join("\n")
     const offending = cycle.entries[0]?.label ?? shape
+    const reason = stillRunning
+      ? `you have started ${shape} ${attempt} times, the last one is still running`
+      : `you have repeated ${shape} ${attempt} times with identical results`
     if (level === 1) {
+      if (stillRunning) {
+        return (
+          `loop-unblock blocked this call: ${offending} is already running with the same input. ` +
+          `Wait for the running call to finish and use the result you already have, or take a different next step.`
+        )
+      }
       return (
         `loop-unblock blocked this call: you already ran ${offending} with the same input and got the same result, ` +
         `and you are making no progress. Use the result you already have, or take a different next step.`
@@ -935,20 +1078,20 @@ export class LoopUnblock {
     }
     if (level === 2) {
       return (
-        `loop-unblock blocked this call: you have repeated ${shape} ${attempt} times with identical results.\n` +
+        `loop-unblock blocked this call: ${reason}.\n` +
         `${tried}\n` +
-        `${BREAK_MENU}`
+        `${PLAN_STEPS} ${ONE_AT_A_TIME} ${HELP_TAIL}`
       )
     }
     if (level === 3) {
       return (
-        `loop-unblock stopped this turn: you have repeated ${shape} ${attempt} times with identical results.\n` +
+        `loop-unblock stopped this turn: ${reason}.\n` +
         `${tried}\n` +
         `The turn is aborted and restarted from step 1 with the list above.`
       )
     }
     return (
-      `loop-unblock stopped this turn: you have repeated ${shape} ${attempt} times with identical results, ` +
+      `loop-unblock stopped this turn: ${reason}, ` +
       `and the automatic restarts are used up. Do not run it again.\n` +
       `${tried}\n` +
       `State what you need from the user: the goal, what you already tried, and one short question. Then wait.`

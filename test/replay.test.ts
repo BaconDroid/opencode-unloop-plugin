@@ -26,7 +26,7 @@ test("the recorded loop escalates from level 1 to level 4 in replay", () => {
 
   const all = verdicts(steps)
   assert.match(message(all[0]), /use the result you already have/i)
-  assert.match(message(all[1]), /use a different tool/)
+  assert.match(message(all[1]), /todowrite/)
   assert.match(message(all[2]), /stopped this turn/)
   assert.match(message(all[3]), /what you need from the user/i)
   assert.match(message(all[3]), /npm test/)

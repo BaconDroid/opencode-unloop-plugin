@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Waits for the end of a turn with the events of OpenCode 2.x that really fire: `session.execution.succeeded`, `session.execution.failed` and `session.execution.interrupted`. The `session.idle` event is not published by OpenCode 2.4.2 any more, so the calls that a cut off turn left behind were never forgotten on 2.x. The `experimental.idle` hook of the plugin API does not run after an interruption, so it cannot stand in for the event.
+- Forgets the calls that a cut off turn left behind when the restart happens: a restart is not a user message, so the calls of the turn that was aborted survived it and refused the first call of the new turn. The loop counters and the serial mode keep their meaning: the serial mode still ends with the first file edit or with the next user message.
+
+- Adds serial mode: from the second repetition on, a session runs one tool call at a time. A call that starts next to a call that is still running is refused with a short error that asks the model to wait for its result, and that refusal does not count as a repetition. Serial mode ends with the first file edit or with the next user message.
+- Counts a call that is still running as a repetition: the same call with the same arguments, started while an identical one runs, walks the levels up like any other loop. The running calls are remembered per session; the ones a cut off turn left behind are forgotten when the turn ends, with the next user message, and after ten minutes.
+- Restores the `todowrite` prescription of level 2 and of the restart prompt: the model writes 3-5 small steps, does them one at a time and checks the result of every step before the next one, then changes the input or uses another tool.
+- Keeps the slate of the last loop in a compaction, so the model reads what was already tried after the history of the session was summarized.
 - Fixes the hash of a result: the timings and the timestamps of a result are
   left out, so two runs of the same call with the same output are the same
   result and a straight repetition is detected from the third call on.
@@ -9,7 +16,7 @@
 - Adds three budgets: `maxTurnMinutes` (30), `maxConsecutiveFailures` (10) and `maxTokensPerTurn` (off). A budget stops the call like level 2 does and spends one unit of the restart budget that the loop levels spend.
 - Reads the token counts of a session from the `session.usage.updated` event of OpenCode 2.x, and the failures of a call from the `execute.after` status of 2.x and the `message.part.updated` event of 1.x.
 - Adds a JSONL replay harness that feeds recorded events through the core offline, and the recordings under `test/fixtures/`.
-- Names the call that repeats in the message of level 1 and says that the turn makes no progress. Level 2 offers three ways out of the loop (another tool, other arguments, a question to the user) instead of a `todowrite` prescription: the tool was never verified to exist in the agents this plugin runs on.
+- Names the call that repeats in the message of level 1 and says that the turn makes no progress.
 - Writes the state of a session to `<project>/.loop-unblock/<sessionID>.json` when a loop reaches level 3, and reads it back when the memory of the plugin is gone, so a restart that was pending survives a restart of OpenCode. The state falls back to the plugin storage under `relaunch/<sessionID>` when the project directory is not known.
 - Adds `freshContextRelaunch` (off): the level-3 restart starts a new session and prompts it with the goal and the slate of the state file, instead of restarting the same session.
 - Detects a reasoning loop from the `session.reasoning.delta` events: the reasoning of one assistant message is cut into chunks, and three chunk pairs in a row that are 60% alike steer the model with a `session.synthetic` message. A turn may steer twice, the steers are five seconds apart, and every steer spends one unit of the restart budget, so a model that keeps looping runs into the level 3 and level 4 of the tool loop.

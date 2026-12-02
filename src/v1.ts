@@ -22,14 +22,26 @@ export const LoopUnblockV1 = async (
 
   const hooks: Hooks = {
     "tool.execute.before": async (input, output) => {
-      const verdict = engine.before(input.sessionID, { tool: input.tool, input: output.args })
+      const verdict = engine.before(
+        input.sessionID,
+        { tool: input.tool, input: output.args },
+        input.callID,
+      )
       if (verdict.kind === "allow") return
-      if (verdict.level === 3 || verdict.level === 4) setTimeout(() => void abortTurn(client, input.sessionID), 0)
+      if (verdict.kind === "block" && (verdict.level === 3 || verdict.level === 4)) {
+        setTimeout(() => void abortTurn(client, input.sessionID), 0)
+      }
       throw new Error(verdict.message)
     },
 
     "tool.execute.after": async (input, output) => {
-      engine.after(input.sessionID, { tool: input.tool, input: input.args }, output.output)
+      engine.after(
+        input.sessionID,
+        { tool: input.tool, input: input.args },
+        output.output,
+        "unknown",
+        input.callID,
+      )
     },
 
     "chat.message": async (input, output) => {
@@ -41,9 +53,16 @@ export const LoopUnblockV1 = async (
       engine.noteUserMessage(input.sessionID, text)
     },
 
+    "experimental.session.compacting": async (input, output) => {
+      const tried = engine.triedText(input.sessionID)
+      if (!tried) return
+      output.context.push(`loop-unblock - already tried, do not repeat:\n${tried}`)
+    },
+
     event: async ({ event }) => {
       if (event.type === "session.idle") {
         const sessionID = event.properties.sessionID
+        engine.noteIdle(sessionID)
         const relaunch = engine.takeRelaunch(sessionID)
         if (!relaunch) return
         const body = { parts: [{ type: "text" as const, text: relaunch.text }] }

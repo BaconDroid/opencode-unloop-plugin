@@ -23,7 +23,7 @@ test("the time budget stops a turn that runs over its minutes", () => {
   assert.equal(verdict.kind === "block" ? verdict.level : 0, 2)
   assert.equal(verdict.kind === "block" ? verdict.budget?.kind : "", "time")
   assert.match(verdict.kind === "block" ? verdict.message : "", /running for 6 minutes/)
-  assert.match(verdict.kind === "block" ? verdict.message : "", /use a different tool/)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /todowrite/)
 })
 
 test("the time budget starts over after the intervention", () => {
@@ -74,7 +74,7 @@ test("the failure budget stops a turn after the allowed failures", () => {
   assert.match(verdict.kind === "block" ? verdict.message : "", /3 failed tool results in a row/)
   assert.match(verdict.kind === "block" ? verdict.message : "", /Already tried:/)
   assert.match(verdict.kind === "block" ? verdict.message : "", /npm test/)
-  assert.match(verdict.kind === "block" ? verdict.message : "", /use a different tool/)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /todowrite/)
 })
 
 test("a successful call ends the streak of failures", () => {

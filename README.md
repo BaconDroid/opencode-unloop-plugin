@@ -36,12 +36,32 @@ still works.
 | Level | When | What the model gets |
 |---|---|---|
 | 1 | the cycle repeated once | a short error that names the call that repeats and says that the turn makes no progress |
-| 2 | the cycle repeated twice | an error with a slate of what was tried, and three ways out: another tool, other arguments, or a question to the user |
-| 3 | the cycle repeated three times | the turn is aborted, and the session is restarted at `session.idle` with the goal, the slate and "step 1" |
+| 2 | the cycle repeated twice | an error with a slate of what was tried and the plan: write 3-5 small steps with todowrite, do them one at a time, and change the input or use another tool |
+| 3 | the cycle repeated three times | the turn is aborted, and the session is restarted when the turn ends, with the goal, the slate and "step 1" |
 | 4 | the restarts are used up | the turn is aborted without a restart, and the model states what it needs from the user |
 
 A session may be restarted twice per user message. A new user message gives the
 budget back.
+
+## Serial mode
+
+The calls that are running right now are remembered per session, with the id of
+the call the host reports.
+
+The same call with the same arguments, started while an identical one is still
+running, counts as a repetition: it walks the levels up like any other loop.
+
+From level 2 on, the session runs in serial mode: one tool call at a time. A
+call that starts next to a running one is refused with a short error that asks
+the model to wait for the result of the running call. A refusal in serial mode
+is not a repetition: it does not count as a step up the levels.
+
+Serial mode ends as soon as the model shows progress again: the first file
+edit, or the next user message. The calls that a cut off turn left behind are
+forgotten when the turn ends, when the next user message arrives, and after
+ten minutes. A restart is not a user message: the calls that the cut off turn
+left behind are forgotten when the restart happens, and the serial mode stays
+on until the model shows progress again.
 
 ## Budgets
 
@@ -66,8 +86,8 @@ A repeated call is caught first: a budget only steps in for a call that is not
 a loop.
 
 A budget stops the call the way level 2 does: the model gets an error with the
-slate of what was tried, and three ways out of the loop: use another tool, use
-other arguments, or stop and tell the user what you are stuck on. It spends one
+slate of what was tried, and the plan: write 3-5 small steps with todowrite, do
+them one at a time, and change the input or use another tool. It spends one
 unit of the restart budget that the loop levels spend, so once that budget is
 used up the next breach stops the turn and the model states what it needs from
 the user. The budget starts over after an intervention, so the model gets one
@@ -195,6 +215,14 @@ The cut leaves a short marker where the repeated output was, so the model
 sees that the output is gone instead of a hole in the conversation. The option
 is off by default: pruning changes what the model reads.
 
+## The slate of a compaction
+
+A compaction throws the history of a session away and keeps a summary of it.
+The slate of the last loop is added to that compaction, so the model reads what
+was already tried and does not run the same call again after the summary: the
+`session.compaction` hook in 2.x, the `experimental.session.compacting` hook in
+1.x.
+
 ## The other options
 
 | Option | Default | What it does |
@@ -242,6 +270,11 @@ OpenCode 1.x uses the older plugin API: point `plugin` at `opencode-unloop-plugi
   file written by a shell command is not noticed.
 - It relies on OpenCode 2.x's `tool.hook("execute.before" | "execute.after")`
   plugin API, and on the 1.x `tool.execute.before` hook for the `v1` entry.
+- The 2.x entry waits for the end of a turn with the `session.execution.succeeded`,
+  `session.execution.failed` and `session.execution.interrupted` events. The
+  `session.idle` event of the older hosts is still listened to, but OpenCode
+  2.4.2 does not publish it any more, and the `experimental.idle` hook of the
+  plugin API does not run after an interruption, so it cannot stand in for it.
 - The token budget needs the `session.usage.updated` event, which OpenCode 2.x
   sends. The 1.x entry has no token counts, so it has no token budget.
 - The state on disk, the fresh session for the restart, the reasoning-loop
