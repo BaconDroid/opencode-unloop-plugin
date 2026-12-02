@@ -58,11 +58,11 @@ test("the recorded tokens stop the turn at the token budget", () => {
 
 test("the recorded clock stops the turn at the time budget", () => {
   const steps = replay(fixture("time-budget.jsonl"), { maxTurnMinutes: 10 })
-  assert.deepEqual(levels(steps), [0, 2])
+  assert.deepEqual(levels(steps), [0, 0, 2])
 
   const last = verdicts(steps).at(-1)
   assert.equal(last?.kind === "block" ? last.budget?.kind : "", "time")
-  assert.match(message(last), /running for 10 minutes/)
+  assert.match(message(last), /no new results for 10 minutes/)
 })
 
 test("a broken recording names the line", () => {

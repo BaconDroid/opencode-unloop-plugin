@@ -8,7 +8,7 @@ function call(tool: string, input: unknown = {}) {
 
 const START = 1_700_000_000_000
 
-test("the time budget stops a turn that runs over its minutes", () => {
+test("the time budget stops a turn that produces no new results for its minutes", () => {
   let clock = START
   const unblock = new LoopUnblock({ maxTurnMinutes: 5, now: () => clock })
   const bash = call("bash", { command: "npm test" })
@@ -22,7 +22,7 @@ test("the time budget stops a turn that runs over its minutes", () => {
   assert.equal(verdict.kind, "block")
   assert.equal(verdict.kind === "block" ? verdict.level : 0, 2)
   assert.equal(verdict.kind === "block" ? verdict.budget?.kind : "", "time")
-  assert.match(verdict.kind === "block" ? verdict.message : "", /running for 6 minutes/)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /no new results for 6 minutes/)
   assert.match(verdict.kind === "block" ? verdict.message : "", /todowrite/)
 })
 
@@ -53,6 +53,74 @@ test("a new user message gives the time budget back", () => {
 
   unblock.noteUserMessage("s1", "second task")
   assert.equal(unblock.before("s1", bash).kind, "allow")
+})
+
+test("a turn that keeps producing new results never hits the time budget", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 30, now: () => clock })
+  unblock.noteUserMessage("s1", "watch the deploy")
+
+  for (let step = 0; step < 40; step++) {
+    const status = call("bash", { command: `kubectl get pod app-${step}` })
+    clock += 60_000
+    assert.equal(unblock.before("s1", status).kind, "allow")
+    unblock.after("s1", status, `pod app-${step} is Running`)
+  }
+
+  assert.equal(clock - START, 40 * 60_000)
+})
+
+test("the time budget stops a turn whose results stop changing", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 30, now: () => clock })
+  unblock.noteUserMessage("s1", "watch the deploy")
+
+  const status = call("bash", { command: "kubectl get pods" })
+  clock += 60_000
+  assert.equal(unblock.before("s1", status).kind, "allow")
+  unblock.after("s1", status, "app Running")
+
+  const logs = call("bash", { command: "kubectl logs app" })
+  clock += 14 * 60_000
+  assert.equal(unblock.before("s1", logs).kind, "allow")
+  unblock.after("s1", logs, "app Running")
+
+  clock += 16 * 60_000
+  const verdict = unblock.before("s1", call("bash", { command: "kubectl describe pod app" }))
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 2)
+  assert.equal(verdict.kind === "block" ? verdict.budget?.kind : "", "time")
+  assert.equal(verdict.kind === "block" ? verdict.budget?.observed : 0, 30)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /no new results for 30 minutes/)
+})
+
+test("a file edit starts the clock of the time budget over", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 30, now: () => clock })
+  unblock.noteUserMessage("s1", "watch the deploy")
+
+  const status = call("bash", { command: "kubectl get pods" })
+  clock += 60_000
+  assert.equal(unblock.before("s1", status).kind, "allow")
+  unblock.after("s1", status, "app Running")
+
+  clock += 40 * 60_000
+  unblock.after("s1", call("edit", { filePath: "notes.md" }), "edited 1 file")
+
+  clock += 20 * 60_000
+  assert.equal(unblock.before("s1", call("bash", { command: "kubectl logs app" })).kind, "allow")
+})
+
+test("a turn of zero minutes turns the time budget off", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 0, now: () => clock })
+  unblock.noteUserMessage("s1", "watch the deploy")
+
+  const status = call("bash", { command: "kubectl get pods" })
+  unblock.after("s1", status, "app Running")
+
+  clock += 120 * 60_000
+  assert.equal(unblock.before("s1", call("bash", { command: "kubectl logs app" })).kind, "allow")
 })
 
 test("the failure budget stops a turn after the allowed failures", () => {

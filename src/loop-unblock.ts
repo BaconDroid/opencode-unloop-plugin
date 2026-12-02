@@ -76,7 +76,7 @@ export type Options = {
   maxSessions?: number
   /** Calls kept in the journal of a session. */
   window?: number
-  /** Wall-clock minutes one turn may take. 0 turns the budget off. */
+  /** Minutes one turn may go without progress. 0 turns the budget off. */
   maxTurnMinutes?: number
   /** Failed tool results in a row that are allowed. 0 turns the budget off. */
   maxConsecutiveFailures?: number
@@ -175,7 +175,12 @@ type Session = {
   pending?: Pending
   /** The slate of the last blocked call. */
   slate: string[]
-  turnStartedAt: number
+  /**
+   * When the turn last made progress: a tool result that differs from the
+   * previous recorded one, a file edit, or a new user message. The time budget
+   * counts from here.
+   */
+  lastProgressAt: number
   consecutiveFailures: number
   failures: Entry[]
   tokens: number
@@ -588,7 +593,7 @@ export class LoopUnblock {
         attempts: new Map(),
         relaunches: 0,
         slate: [],
-        turnStartedAt: this.now(),
+        lastProgressAt: this.now(),
         consecutiveFailures: 0,
         failures: [],
         tokens: 0,
@@ -650,9 +655,12 @@ export class LoopUnblock {
       session.consecutiveFailures = 0
       session.failures = []
       session.serial = false
+      session.lastProgressAt = this.now()
       return
     }
     const entry = entryOf(call, result)
+    const previous = session.journal[session.journal.length - 1]
+    if (!previous || previous.result !== entry.result) session.lastProgressAt = this.now()
     session.journal.push(entry)
     if (session.journal.length > this.window) session.journal.shift()
     if (status === "error") this.pushFailure(session, entry)
@@ -666,7 +674,7 @@ export class LoopUnblock {
     session.attempts.clear()
     session.consecutiveFailures = 0
     session.failures = []
-    session.turnStartedAt = this.now()
+    session.lastProgressAt = this.now()
     session.tokenBaseline = session.tokens
     session.interventions = 0
     session.reasoning = { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [] }
@@ -981,7 +989,7 @@ export class LoopUnblock {
   private timeBudget(session: Session): Verdict | undefined {
     const limit = this.maxTurnMinutes
     if (limit <= 0) return undefined
-    const elapsed = Math.floor((this.now() - session.turnStartedAt) / 60_000)
+    const elapsed = Math.floor((this.now() - session.lastProgressAt) / 60_000)
     if (elapsed < limit) return undefined
     return this.budgetBlock(
       session,
@@ -989,7 +997,7 @@ export class LoopUnblock {
       limit,
       elapsed,
       [],
-      `this turn has been running for ${elapsed} minutes, over the budget of ${limit}.`,
+      `the turn has produced no new results for ${elapsed} minutes, over the budget of ${limit}.`,
     )
   }
 
@@ -1032,7 +1040,7 @@ export class LoopUnblock {
       session.tokenBaseline = session.tokens
       return
     }
-    session.turnStartedAt = this.now()
+    session.lastProgressAt = this.now()
   }
 
   private budgetMessage(level: Level, reason: string, slate: string[]): string {

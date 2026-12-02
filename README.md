@@ -78,7 +78,7 @@ each one is configured in `opencode.json`:
 
 | Option | Default | What it stops |
 |---|---|---|
-| `maxTurnMinutes` | 30 | a turn that runs longer than this many minutes since the last user message |
+| `maxTurnMinutes` | 30 | a turn that goes this many minutes without producing a new result |
 | `maxConsecutiveFailures` | 10 | a turn with this many failed tool results in a row |
 | `maxTokensPerTurn` | 0 (off) | a turn that spends more than this many tokens |
 
@@ -93,8 +93,12 @@ used up the next breach stops the turn and the model states what it needs from
 the user. The budget starts over after an intervention, so the model gets one
 more window of the same size.
 
-- `maxTurnMinutes` and `maxConsecutiveFailures` count from the last user
-  message, and a new message gives both back.
+- `maxTurnMinutes` counts the minutes a turn goes without progress: a tool
+  result that differs from the previous one, a file edit, or a new user
+  message starts the clock over. A turn that keeps producing new results is
+  never stopped, a turn whose results stop changing is.
+- `maxConsecutiveFailures` counts from the last user message, and a new message
+  gives it back.
 - `maxTokensPerTurn` counts the tokens of the turn. OpenCode reports them with
   the `session.usage.updated` event, and they add up over the session. The
   default is off, because the count includes the context that every step sends
