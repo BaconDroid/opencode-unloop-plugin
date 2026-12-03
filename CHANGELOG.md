@@ -15,7 +15,19 @@
   left out, so two runs of the same call with the same output are the same
   result and a straight repetition is detected from the third call on.
 - Renames the package to `opencode-unloop-plugin`.
-- Adds three budgets: `maxTurnMinutes` (30), `maxConsecutiveFailures` (10) and `maxTokensPerTurn` (off). A budget stops the call like level 2 does and spends one unit of the restart budget that the loop levels spend.
+- Proved against a real host, not only unit-tested: the goal survives a plugin
+  reload (mid-turn reload at 15:04:11, relaunch at 15:04:36 carried the real
+  prompt text, placeholder count 0), the pruning holds for the second request
+  of a loop too (marker in both the level-3 and the relaunched request), and a
+  new user message turns serial mode off (prompt 1 refused a parallel pair,
+  prompt 2 ran both calls). Evidence in `e2e/REPORT-evidence-gaps.md`.
+- Documents a conflict with `opencode-compaction-plugin`: when both run, its
+  dedup replaces our marker with `[deduped: ...]` on repeated calls - 0 of 9
+  request bodies kept our marker with compaction, 3 of 10 without. The fix
+  belongs on their side (`dedup.protectedTools`, or a guard around the marker
+  of another plugin) because the last plugin in the chain writes last and we
+  run first.
+- Documents three budgets: `maxTurnMinutes` (30), `maxConsecutiveFailures` (10) and `maxTokensPerTurn` (off). A budget stops the call like level 2 does and spends one unit of the restart budget that the loop levels spend.
 - Reads the token counts of a session from the `session.usage.updated` event of OpenCode 2.x, and the failures of a call from the `execute.after` status of 2.x and the `message.part.updated` event of 1.x.
 - Adds a JSONL replay harness that feeds recorded events through the core offline, and the recordings under `test/fixtures/`.
 - Names the call that repeats in the message of level 1 and says that the turn makes no progress.

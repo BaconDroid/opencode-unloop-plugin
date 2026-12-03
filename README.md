@@ -313,6 +313,22 @@ OpenCode 1.x uses the older plugin API: point `plugin` at `opencode-unloop-plugi
 - The pruning needs the repeated output to be in the context as text. A tool
   that returns its output in another shape is not found, and nothing is cut.
 
+## Interference with opencode-compaction-plugin
+
+When [opencode-compaction-plugin](https://github.com/BaconDroid/opencode-compaction-plugin)
+runs in the same host, its dedup step replaces this plugin's marker with its
+own `[deduped: ...]` text on repeated calls: measured on a real run, 0 of 9
+request bodies kept our marker with compaction enabled, 3 of 10 without it.
+Their hook runs after ours (the `plugins` array order decides), and their
+`syncPart` writes the deduped output back over ours.
+
+The marker is a diagnostic, not a control: losing it does not change what is
+sent to the model - the repeated output is still cut - but it removes the
+explanation of why the text is short. The fix belongs on the compaction side:
+`dedup.protectedTools` lists the calls whose output must not be rewritten, or
+a guard around markers this plugin inserts. `dedup.enabled: false` in
+`~/.config/opencode/compaction.json` turns the overwrite off entirely.
+
 ## Notes
 
 - Level 3 aborts the turn and restarts the session. `opencode run` then exits
