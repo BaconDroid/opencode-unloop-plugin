@@ -289,3 +289,67 @@ test("a result that points at itself does not hang the hash", () => {
 
   assert.equal(unblock.before("s1", shell).kind, "block")
 })
+
+test("a child session keeps the orchestrator levels of the first two repetitions", () => {
+  const child = engine()
+  child.noteChild("s1")
+  const parent = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  for (const unblock of [child, parent]) {
+    unblock.after("s1", bash, "FAIL: 2 tests failed")
+    unblock.after("s1", bash, "FAIL: 2 tests failed")
+  }
+
+  const messages: string[] = []
+  for (const unblock of [child, parent]) {
+    for (let i = 0; i < 2; i++) {
+      const verdict = unblock.before("s1", bash)
+      messages.push(verdict.kind === "block" ? verdict.level + " " + verdict.message : "allow")
+    }
+  }
+  assert.deepEqual(messages.slice(0, 2), messages.slice(2))
+})
+
+test("a child session at the third repetition is asked to report to its caller", () => {
+  const unblock = engine()
+  unblock.noteChild("s1")
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+  unblock.before("s1", bash)
+  unblock.before("s1", bash)
+
+  const third = unblock.before("s1", bash)
+  const message = third.kind === "block" ? third.message : ""
+  assert.equal(third.kind === "block" ? third.level : 0, 2)
+  assert.match(message, /unloop blocked this call/)
+  assert.match(message, /running as a subagent/)
+  assert.match(message, /the orchestrator/)
+  assert.match(message, /do not restart yourself/i)
+  assert.match(message, /Already tried:/)
+  assert.match(message, /- bash `npm test` > FAIL: 2 tests failed \(2x\)/)
+  assert.match(message, /what you need from the caller/i)
+  assert.doesNotMatch(message, /todowrite/)
+  assert.deepEqual(third.kind === "block" ? third.slate : [], ["- bash `npm test` > FAIL: 2 tests failed (2x)"])
+
+  const fourth = unblock.before("s1", bash)
+  assert.equal(fourth.kind === "block" ? fourth.level : 0, 4)
+  assert.match(fourth.kind === "block" ? fourth.message : "", /the turn is aborted/)
+  assert.match(fourth.kind === "block" ? fourth.message : "", /report the orchestrator receives/)
+})
+
+test("a child session never spends the restart budget", () => {
+  const unblock = engine()
+  unblock.noteChild("s1")
+  const bash = call("bash", { command: "npm test" })
+
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+  unblock.after("s1", bash, "FAIL: 2 tests failed")
+  for (let i = 0; i < 4; i++) unblock.before("s1", bash)
+
+  assert.equal(unblock.state("s1").relaunches, 0)
+  assert.equal(unblock.takeRelaunch("s1"), undefined)
+  assert.equal(unblock.relaunchCount("s1"), 0)
+})

@@ -24,6 +24,8 @@ type Storage = {
 
 const PRUNE_MARKER = "\n[unloop] the repeated output above was cut to break the loop.\n"
 
+const MAX_PARENT_LOOKUPS = 500
+
 const plugin: Plugin.Plugin = {
   id: "unloop",
 
@@ -33,8 +35,10 @@ const plugin: Plugin.Plugin = {
     const abort = new AbortController()
     const directory = projectDirectory(ctx)
     const handled = new Map<string, number>()
+    const parents = new Map<string, Promise<boolean>>()
 
     await ctx.tool.hook("execute.before", async (event) => {
+      if (await isChildSession(ctx, parents, event.sessionID)) engine.noteChild(event.sessionID)
       const verdict = engine.before(
         event.sessionID,
         { tool: event.tool, input: event.input },
@@ -137,6 +141,40 @@ const plugin: Plugin.Plugin = {
 function projectDirectory(ctx: Context): string | undefined {
   const directory = ctx.location?.project?.directory
   return typeof directory === "string" && directory.length > 0 ? directory : undefined
+}
+
+/**
+ * True when the host reports a parent session for this one: the call runs in a
+ * subagent. The answer never changes, so it is looked up once, and a lookup
+ * that fails counts as an orchestrator: a session is never mistaken for a
+ * child.
+ */
+async function isChildSession(
+  ctx: Context,
+  parents: Map<string, Promise<boolean>>,
+  sessionID: string,
+): Promise<boolean> {
+  let known = parents.get(sessionID)
+  if (!known) {
+    known = resolveParent(ctx, sessionID)
+    parents.set(sessionID, known)
+    if (parents.size > MAX_PARENT_LOOKUPS) parents.delete(parents.keys().next().value!)
+  } else {
+    parents.delete(sessionID)
+    parents.set(sessionID, known)
+  }
+  return known
+}
+
+async function resolveParent(ctx: Context, sessionID: string): Promise<boolean> {
+  if (typeof ctx.session.get !== "function") return false
+  try {
+    const info = await ctx.session.get({ sessionID })
+    const parentID: string | undefined = info?.parentID
+    return typeof parentID === "string" && parentID.length > 0
+  } catch {
+    return false
+  }
 }
 
 function storageOf(ctx: Context): Storage | undefined {

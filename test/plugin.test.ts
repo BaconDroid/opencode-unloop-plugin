@@ -4,13 +4,20 @@ import plugin from "../src/index.ts"
 
 type Hook = (event: never) => Promise<void> | void
 
+type HostOptions = {
+  hangWait?: boolean
+  parents?: Record<string, string>
+  getFails?: boolean
+}
+
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
-async function host({ hangWait = false } = {}) {
+async function host({ hangWait = false, parents = {}, getFails = false }: HostOptions = {}) {
   const hooks: Record<string, Hook> = {}
   const prompts: { sessionID: string; text: string }[] = []
   const interrupts: string[] = []
   const waits: string[] = []
+  const parentLookups: string[] = []
   const queue: unknown[] = []
   let wake: (() => void) | undefined
 
@@ -19,6 +26,12 @@ async function host({ hangWait = false } = {}) {
     session: {
       hook: async (name: string, callback: Hook) => void (hooks["session." + name] = callback),
       interrupt: async ({ sessionID }: { sessionID: string }) => void interrupts.push(sessionID),
+      get: async ({ sessionID }: { sessionID: string }) => {
+        parentLookups.push(sessionID)
+        if (getFails) throw new Error("no such session: " + sessionID)
+        const parentID = parents[sessionID]
+        return parentID ? { id: sessionID, parentID } : { id: sessionID }
+      },
       wait: async ({ sessionID }: { sessionID: string }) => {
         waits.push(sessionID)
         if (hangWait) await new Promise(() => {})
@@ -81,7 +94,7 @@ async function host({ hangWait = false } = {}) {
     await turnEnded(sessionID, "session.idle")
   }
 
-  return { run, start, hooks, userMessage, idle, turnEnded, prompts, interrupts, waits }
+  return { run, start, hooks, userMessage, idle, turnEnded, prompts, interrupts, waits, parentLookups }
 }
 
 test("a straight loop is blocked, then escalated, then the turn is aborted and restarted", async () => {
@@ -276,4 +289,101 @@ test("the 2.x adapter keeps the slate of the loop in a compaction", async () => 
   await hooks["session.compaction"]!(event as never)
   assert.match(event.system[0]?.text ?? "", /already tried/)
   assert.match(event.system[0]?.text ?? "", /npm test/)
+})
+
+test("a child session is asked for a report to its caller instead of a restart", async () => {
+  const { run, prompts, interrupts } = await host({ parents: { child: "parent" } })
+
+  await run("bash", { command: "npm test" }, "same output", "child")
+  await run("bash", { command: "npm test" }, "same output", "child")
+  assert.match(await run("bash", { command: "npm test" }, "same output", "child"), /use the result you already have/i)
+  assert.match(await run("bash", { command: "npm test" }, "same output", "child"), /todowrite/)
+  const report = await run("bash", { command: "npm test" }, "same output", "child")
+
+  assert.match(report, /running as a subagent/)
+  assert.match(report, /the orchestrator/)
+  assert.match(report, /do not restart yourself/i)
+  assert.match(report, /Already tried:/)
+  assert.match(report, /- bash `npm test` > same output \(2x\)/)
+  assert.match(report, /what you need from the caller/i)
+  assert.doesNotMatch(report, /todowrite/)
+
+  await tick()
+  assert.deepEqual(interrupts, [])
+  assert.deepEqual(prompts, [])
+})
+
+test("a child session at the fourth repetition has its turn aborted, still without a restart", async () => {
+  const { run, prompts, interrupts } = await host({ parents: { child: "parent" } })
+
+  await run("bash", { command: "npm test" }, "same output", "child")
+  await run("bash", { command: "npm test" }, "same output", "child")
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assert.match(await run("bash", { command: "npm test" }, "same output", "child"), /^BLOCKED/)
+  }
+  const stopped = await run("bash", { command: "npm test" }, "same output", "child")
+  assert.match(stopped, /stopped this turn/)
+  assert.match(stopped, /the turn is aborted/)
+  assert.match(stopped, /report the orchestrator receives/)
+
+  await tick()
+  assert.deepEqual(interrupts, ["child"])
+  assert.deepEqual(prompts, [])
+})
+
+test("an orchestrator session still restarts at the third repetition", async () => {
+  const { run, prompts, interrupts } = await host({ parents: { child: "parent" } })
+
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  assert.match(await run("bash", { command: "npm test" }), /stopped this turn/)
+
+  await tick()
+  assert.deepEqual(interrupts, ["s1"])
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
+  assert.match(prompts[0]?.text ?? "", /npm test/)
+})
+
+test("a parent lookup that fails leaves the session an orchestrator", async () => {
+  const { run, prompts, interrupts, parentLookups } = await host({ getFails: true })
+
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  assert.match(await run("bash", { command: "npm test" }), /stopped this turn/)
+
+  await tick()
+  assert.deepEqual(interrupts, ["s1"])
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
+  assert.deepEqual(parentLookups, ["s1"])
+})
+
+test("a session without a parentID is an orchestrator", async () => {
+  const { run, prompts, interrupts } = await host()
+
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  await run("bash", { command: "npm test" })
+  assert.match(await run("bash", { command: "npm test" }), /stopped this turn/)
+
+  await tick()
+  assert.deepEqual(interrupts, ["s1"])
+  assert.equal(prompts.length, 1)
+})
+
+test("the parent of a session is looked up once", async () => {
+  const { run, start, parentLookups } = await host({ parents: { a: "parent" } })
+
+  await run("bash", { command: "npm test" }, "same output", "a")
+  await run("bash", { command: "npm test" }, "same output", "a")
+  await start("bash", { command: "npm run build" }, "b")
+  await start("bash", { command: "npm run build" }, "b")
+
+  assert.deepEqual(parentLookups, ["a", "b"])
 })

@@ -44,6 +44,12 @@ export type Verdict =
     }
   | {
       kind: "block"
+      /**
+       * What the adapter does with the call: levels 1 and 2 refuse it, level 3
+       * refuses it and restarts the turn, level 4 refuses it and aborts the
+       * turn. A child session reports to its caller instead of restarting, so
+       * its third repetition is refused at level 2.
+       */
       level: Level
       /** The text the model sees as the tool error. */
       message: string
@@ -198,6 +204,8 @@ type Session = {
   stamp: number
   /** One tool call at a time, until the model shows progress again. */
   serial: boolean
+  /** The host reports a parent session: this session runs as a subagent. */
+  child: boolean
 }
 
 const DEFAULT_WINDOW = 30
@@ -605,6 +613,7 @@ export class LoopUnblock {
         poison: [],
         stamp: 0,
         serial: false,
+        child: false,
       }
       this.sessions.set(sessionID, session)
       if (this.sessions.size > this.maxSessions) this.sessions.delete(this.sessions.keys().next().value!)
@@ -686,6 +695,15 @@ export class LoopUnblock {
   /** The session is idle: the calls left behind by an aborted turn are gone. */
   noteIdle(sessionID: string): void {
     this.clearLiveCalls(sessionID)
+  }
+
+  /**
+   * The host reports a parent for this session: it runs as a subagent, and its
+   * caller reads its final message. The adapter resolves this once and reports
+   * it here; a session without a parent is an orchestrator.
+   */
+  noteChild(sessionID: string): void {
+    this.session(sessionID).child = true
   }
 
   /**
@@ -900,6 +918,7 @@ export class LoopUnblock {
     stillRunning: boolean,
   ): Verdict {
     session.slate = slate
+    if (session.child) return this.childBlock(session, attempt, slate, cycle, stillRunning)
     let level = this.level(attempt, session.relaunches)
     if (level === 3 && this.steeredRecently(session)) {
       // A steer just happened: blocking the call is enough, a restart in the
@@ -921,6 +940,28 @@ export class LoopUnblock {
       period: cycle.period,
       attempt,
     }
+  }
+
+  /**
+   * A child session has no turn of its own to restart: its caller reads its
+   * final message. The third repetition, where an orchestrator is restarted,
+   * asks the child for a report instead, and the repetitions after it stop the
+   * turn. Neither spends the restart budget.
+   */
+  private childBlock(
+    session: Session,
+    attempt: number,
+    slate: string[],
+    cycle: Cycle,
+    stillRunning: boolean,
+  ): Verdict {
+    const level: Level = attempt >= 4 ? 4 : attempt >= 2 ? 2 : 1
+    if (attempt >= 3) this.markPoison(session, cycle)
+    const message =
+      attempt >= 3
+        ? this.childMessage(level, cycle, slate, attempt, stillRunning)
+        : this.message(level, cycle, slate, attempt, stillRunning)
+    return { kind: "block", level, message, slate, period: cycle.period, attempt }
   }
 
   private steeredRecently(session: Session): boolean {
@@ -1103,6 +1144,38 @@ export class LoopUnblock {
       `and the automatic restarts are used up. Do not run it again.\n` +
       `${tried}\n` +
       `State what you need from the user: the goal, what you already tried, and one short question. Then wait.`
+    )
+  }
+
+  /**
+   * The text a child session gets once it repeats a cycle. The report is the
+   * only way out: the child cannot restart itself, and its final message is
+   * what the orchestrator that started it receives.
+   */
+  private childMessage(
+    level: Level,
+    cycle: Cycle,
+    slate: string[],
+    attempt: number,
+    stillRunning: boolean,
+  ): string {
+    const shape = cycle.period === 1 ? "this exact call" : `a cycle of ${cycle.period} calls`
+    const reason = stillRunning
+      ? `you have started ${shape} ${attempt} times, the last one is still running`
+      : `you have repeated ${shape} ${attempt} times with identical results`
+    const head =
+      level >= 4
+        ? `unloop stopped this turn: ${reason}, and the turn is aborted here.\n`
+        : `unloop blocked this call: ${reason}.\n`
+    return (
+      head +
+      `You are running as a subagent, in a session the orchestrator started. The orchestrator is waiting for your result, ` +
+      `and nothing here restarts you: do not restart yourself and do not start this task over on your own.\n` +
+      ["Already tried:", ...slate].join("\n") +
+      `\nEnd your turn now and make your final message the report the orchestrator receives:\n` +
+      `- what you already tried, from the list above,\n` +
+      `- what is blocking you,\n` +
+      `- what you need from the caller to finish.`
     )
   }
 }

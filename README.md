@@ -43,6 +43,22 @@ still works.
 A session may be restarted twice per user message. A new user message gives the
 budget back.
 
+## Subagent sessions
+
+A session whose `session.get` reports a parent runs as a subagent. Its final
+message is the result its caller receives, and nothing outside it restarts it,
+so the plugin asks it for a report instead of a restart:
+
+| When | What the subagent gets |
+|---|---|
+| the cycle repeated three times | an error that says it runs as a subagent, that it must not restart itself, and that it must end its turn with a report: what it already tried, what is blocking it, and what it needs from the caller |
+| the cycle repeated four times | the same report, and the turn is aborted |
+
+The report is what reaches the orchestrator: the child's final text is the
+answer its task returns. A subagent never spends the restart budget, and the
+plugin never restarts or prompts one. The parent is looked up once per session
+and remembered; a lookup that fails counts as an orchestrator.
+
 ## Serial mode
 
 The calls that are running right now are remembered per session, with the id of
