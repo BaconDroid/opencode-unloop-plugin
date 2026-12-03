@@ -171,7 +171,7 @@ test("a repeated reasoning is steered with a synthetic message", async () => {
   assert.equal(steers[0]?.sessionID, "s1")
   assert.equal(steers[0]?.delivery, "steer")
   assert.equal(steers[0]?.resume, true)
-  assert.match(steers[0]?.text ?? "", /\[loop-unblock\]/)
+  assert.match(steers[0]?.text ?? "", /\[unloop\]/)
   assert.match(steers[0]?.text ?? "", /repeats itself/)
 })
 

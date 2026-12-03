@@ -92,7 +92,7 @@ test("a straight loop is blocked, then escalated, then the turn is aborted and r
   assert.equal(await run("bash", { command: "npm test" }), "ran")
 
   const first = await run("bash", { command: "npm test" })
-  assert.match(first, /^BLOCKED: loop-unblock blocked this call/)
+  assert.match(first, /^BLOCKED: unloop blocked this call/)
   assert.match(first, /use the result you already have/i)
 
   const second = await run("bash", { command: "npm test" })
@@ -107,7 +107,7 @@ test("a straight loop is blocked, then escalated, then the turn is aborted and r
   assert.deepEqual(waits, ["s1"])
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0]?.sessionID, "s1")
-  assert.match(prompts[0]?.text ?? "", /\[loop-unblock\]/)
+  assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
   assert.match(prompts[0]?.text ?? "", /Goal: make the test suite green/)
   assert.match(prompts[0]?.text ?? "", /step 1/)
 })
@@ -125,7 +125,7 @@ test("the restart waits for the session to go idle", async () => {
 
   await turnEnded()
   assert.equal(prompts.length, 1)
-  assert.match(prompts[0]?.text ?? "", /\[loop-unblock\]/)
+  assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
 })
 
 test("a second user message gives the restart budget back", async () => {

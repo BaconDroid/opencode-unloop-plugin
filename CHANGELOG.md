@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Renames the user-visible brand to `unloop`: the plugin id, the relaunch and prune markers, the state directory `.unloop/`, the env var `UNLOOP_RECORD` and the messages the model reads. The package name `opencode-unloop-plugin` was already renamed.
 - Waits for the end of a turn with the events of OpenCode 2.x that really fire: `session.execution.succeeded`, `session.execution.failed` and `session.execution.interrupted`. The `session.idle` event is not published by OpenCode 2.4.2 any more, so the calls that a cut off turn left behind were never forgotten on 2.x. The `experimental.idle` hook of the plugin API does not run after an interruption, so it cannot stand in for the event.
 - Forgets the calls that a cut off turn left behind when the restart happens: a restart is not a user message, so the calls of the turn that was aborted survived it and refused the first call of the new turn. The loop counters and the serial mode keep their meaning: the serial mode still ends with the first file edit or with the next user message.
 

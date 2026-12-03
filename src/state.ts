@@ -2,7 +2,7 @@
  * opencode-unloop-plugin: the state of a session on disk.
  *
  * When a loop reaches level 3 the state of the session is written to
- * `<project>/.loop-unblock/<sessionID>.json`, the way a file-based agent loop
+ * `<project>/.unloop/<sessionID>.json`, the way a file-based agent loop
  * keeps its memory in files instead of in the context of the model. The file
  * holds the goal, the slate of what was tried and the journal of the calls.
  *
@@ -14,7 +14,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { LoopState } from "./loop-unblock.ts"
 
-export const STATE_DIR = ".loop-unblock"
+export const STATE_DIR = ".unloop"
 
 /** The key the state falls back to when the project directory is not known. */
 export function storageKey(sessionID: string): string {

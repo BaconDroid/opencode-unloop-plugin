@@ -118,7 +118,7 @@ more window of the same size.
 ## The state of a session on disk
 
 When a loop reaches level 3 the state of the session is written to
-`<project>/.loop-unblock/<sessionID>.json`, the way a file-based agent loop
+`<project>/.unloop/<sessionID>.json`, the way a file-based agent loop
 keeps its memory in files instead of in the context of the model:
 
 ```json
@@ -146,7 +146,7 @@ Add the directory to the `.gitignore` of the project, so the state stays out
 of the repository:
 
 ```gitignore
-.loop-unblock/
+.unloop/
 ```
 
 ## A fresh session for the restart
@@ -327,7 +327,7 @@ a package to install from npm, not as this file.
 import { appendFileSync } from "node:fs"
 import type { Plugin } from "@opencode/plugin"
 
-const path = process.env.LOOP_UNBLOCK_RECORD ?? "loop-unblock.jsonl"
+const path = process.env.UNLOOP_RECORD ?? "unloop.jsonl"
 
 const write = (event: unknown) => appendFileSync(path, JSON.stringify(event) + "\n")
 
@@ -368,14 +368,14 @@ export default plugin
 // replay.mjs
 import { replayFile } from "opencode-unloop-plugin"
 
-for (const step of await replayFile("loop-unblock.jsonl", { maxTurnMinutes: 10 })) {
+for (const step of await replayFile("unloop.jsonl", { maxTurnMinutes: 10 })) {
   if (step.type === "before") console.log(step.verdict)
 }
 ```
 
 ```console
 $ node replay.mjs
-{ kind: 'block', level: 1, message: 'loop-unblock blocked this call: ...' }
+{ kind: 'block', level: 1, message: 'unloop blocked this call: ...' }
 ```
 
 The replay takes the same options as the plugin, so a recording can be replayed

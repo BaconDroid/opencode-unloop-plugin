@@ -22,10 +22,10 @@ type Storage = {
   set: (key: string, value: unknown) => Promise<void>
 }
 
-const PRUNE_MARKER = "\n[loop-unblock] the repeated output above was cut to break the loop.\n"
+const PRUNE_MARKER = "\n[unloop] the repeated output above was cut to break the loop.\n"
 
 const plugin: Plugin.Plugin = {
-  id: "loop-unblock",
+  id: "unloop",
 
   setup: async (ctx) => {
     const options = readOptions(ctx.options)
@@ -83,7 +83,7 @@ const plugin: Plugin.Plugin = {
     await ctx.session.hook("compaction", async (event) => {
       const tried = engine.triedText(event.sessionID)
       if (!tried) return
-      event.system.push({ type: "text", text: `loop-unblock - already tried, do not repeat:\n${tried}` })
+      event.system.push({ type: "text", text: `unloop - already tried, do not repeat:\n${tried}` })
     })
 
     void (async () => {

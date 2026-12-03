@@ -70,7 +70,7 @@ test("the 1.x adapter blocks a repeated call and restarts the session at idle", 
 
   assert.equal(await run("bash", { command: "npm test" }), "ran")
   assert.equal(await run("bash", { command: "npm test" }), "ran")
-  assert.match(await run("bash", { command: "npm test" }), /^BLOCKED: loop-unblock blocked this call/)
+  assert.match(await run("bash", { command: "npm test" }), /^BLOCKED: unloop blocked this call/)
   assert.match(await run("bash", { command: "npm test" }), /todowrite/)
   const third = await run("bash", { command: "npm test" })
   assert.match(third, /stopped this turn/)
@@ -82,7 +82,7 @@ test("the 1.x adapter blocks a repeated call and restarts the session at idle", 
   await idle()
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0]?.id, "s1")
-  assert.match(prompts[0]?.text ?? "", /\[loop-unblock\]/)
+  assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
   assert.match(prompts[0]?.text ?? "", /Goal: make the test suite green/)
   assert.match(prompts[0]?.text ?? "", /step 1/)
 })

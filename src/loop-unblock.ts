@@ -12,7 +12,7 @@
 import { createHash } from "node:crypto"
 
 /** Marks the prompt the plugin injects itself, so it is not read as a user message. */
-export const RELAUNCH_MARKER = "[loop-unblock]"
+export const RELAUNCH_MARKER = "[unloop]"
 
 export type ToolCall = { tool: string; input?: unknown }
 
@@ -549,7 +549,7 @@ const ONE_AT_A_TIME =
 const HELP_TAIL = "If you are truly blocked, say exactly what you need from the user."
 
 const SERIAL_MESSAGE =
-  "loop-unblock: serial mode. Run ONE tool call at a time and wait for its result before the next."
+  "unloop: serial mode. Run ONE tool call at a time and wait for its result before the next."
 
 export class LoopUnblock {
   private readonly sessions = new Map<string, Session>()
@@ -1047,13 +1047,13 @@ export class LoopUnblock {
     const tried = slate.length > 0 ? ["Already tried:", ...slate].join("\n") + "\n" : ""
     if (level === 2) {
       return (
-        `loop-unblock blocked this call: ${reason}\n` +
+        `unloop blocked this call: ${reason}\n` +
         `${tried}` +
         `${PLAN_STEPS} ${ONE_AT_A_TIME} ${HELP_TAIL}`
       )
     }
     return (
-      `loop-unblock stopped this turn: ${reason} and the automatic restarts are used up. Do not keep going.\n` +
+      `unloop stopped this turn: ${reason} and the automatic restarts are used up. Do not keep going.\n` +
       `${tried}` +
       `State what you need from the user: the goal, what you already tried, and one short question. Then wait.`
     )
@@ -1075,31 +1075,31 @@ export class LoopUnblock {
     if (level === 1) {
       if (stillRunning) {
         return (
-          `loop-unblock blocked this call: ${offending} is already running with the same input. ` +
+          `unloop blocked this call: ${offending} is already running with the same input. ` +
           `Wait for the running call to finish and use the result you already have, or take a different next step.`
         )
       }
       return (
-        `loop-unblock blocked this call: you already ran ${offending} with the same input and got the same result, ` +
+        `unloop blocked this call: you already ran ${offending} with the same input and got the same result, ` +
         `and you are making no progress. Use the result you already have, or take a different next step.`
       )
     }
     if (level === 2) {
       return (
-        `loop-unblock blocked this call: ${reason}.\n` +
+        `unloop blocked this call: ${reason}.\n` +
         `${tried}\n` +
         `${PLAN_STEPS} ${ONE_AT_A_TIME} ${HELP_TAIL}`
       )
     }
     if (level === 3) {
       return (
-        `loop-unblock stopped this turn: ${reason}.\n` +
+        `unloop stopped this turn: ${reason}.\n` +
         `${tried}\n` +
         `The turn is aborted and restarted from step 1 with the list above.`
       )
     }
     return (
-      `loop-unblock stopped this turn: ${reason}, ` +
+      `unloop stopped this turn: ${reason}, ` +
       `and the automatic restarts are used up. Do not run it again.\n` +
       `${tried}\n` +
       `State what you need from the user: the goal, what you already tried, and one short question. Then wait.`

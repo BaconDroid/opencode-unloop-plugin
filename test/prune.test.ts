@@ -7,7 +7,7 @@ type Hook = (event: never) => Promise<void> | void
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
-const MARKER = "\n[loop-unblock] the repeated output above was cut to break the loop.\n"
+const MARKER = "\n[unloop] the repeated output above was cut to break the loop.\n"
 
 async function host(options: Record<string, unknown> = {}) {
   const hooks: Record<string, Hook> = {}
@@ -139,7 +139,7 @@ test("the context of a session is pruned when the loop reaches level 3", async (
   ]
   await context(messages)
   const text = (messages[0] as { content: { text: string }[] }).content[0]!.text
-  assert.match(text, /\[loop-unblock\] the repeated output above was cut/)
+  assert.match(text, /\[unloop\] the repeated output above was cut/)
   assert.equal(text.includes("same output"), false)
 })
 

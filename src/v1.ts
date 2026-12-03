@@ -56,7 +56,7 @@ export const LoopUnblockV1 = async (
     "experimental.session.compacting": async (input, output) => {
       const tried = engine.triedText(input.sessionID)
       if (!tried) return
-      output.context.push(`loop-unblock - already tried, do not repeat:\n${tried}`)
+      output.context.push(`unloop - already tried, do not repeat:\n${tried}`)
     },
 
     event: async ({ event }) => {

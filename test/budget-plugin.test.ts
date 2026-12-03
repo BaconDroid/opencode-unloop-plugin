@@ -78,7 +78,7 @@ test("the 2.x adapter counts a failed tool result towards the failure budget", a
   assert.equal(await run("bash", { command: "npm run build" }, "error"), "ran")
 
   const blocked = await run("bash", { command: "npm run lint" }, "error")
-  assert.match(blocked, /^BLOCKED: loop-unblock blocked this call/)
+  assert.match(blocked, /^BLOCKED: unloop blocked this call/)
   assert.match(blocked, /todowrite/)
   assert.match(blocked, /npm run build/)
 })
@@ -91,7 +91,7 @@ test("the 2.x adapter reads the token counts of the session", async () => {
 
   await report({ input: 900, output: 400 })
   const blocked = await run("read", { filePath: "b.ts" })
-  assert.match(blocked, /^BLOCKED: loop-unblock blocked this call/)
+  assert.match(blocked, /^BLOCKED: unloop blocked this call/)
   assert.match(blocked, /used 1300 tokens/)
 })
 
@@ -161,7 +161,7 @@ test("the 1.x adapter counts a failed tool part towards the failure budget", asy
   await part("c2", "bash", { command: "npm run build" }, "error")
 
   const blocked = await run("bash", { command: "npm run lint" })
-  assert.match(blocked, /^BLOCKED: loop-unblock blocked this call/)
+  assert.match(blocked, /^BLOCKED: unloop blocked this call/)
   assert.match(blocked, /todowrite/)
 })
 

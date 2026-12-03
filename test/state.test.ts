@@ -11,6 +11,15 @@ type Hook = (event: never) => Promise<void> | void
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
+async function until(check: () => boolean | Promise<boolean>, what: string, ms = 2000): Promise<void> {
+  const deadline = Date.now() + ms
+  for (;;) {
+    if (await check()) return
+    if (Date.now() > deadline) throw new Error("timed out waiting for " + what)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 async function host(options: Record<string, unknown> = {}, directory?: string, hangWait = false) {
   const hooks: Record<string, Hook> = {}
   const prompts: { sessionID: string; text: string }[] = []
@@ -96,7 +105,7 @@ async function loop(session: Awaited<ReturnType<typeof host>>) {
 }
 
 test("the state of a session is written when a loop reaches level 3", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
   try {
     const { run, userMessage } = await host({}, directory, true)
     await userMessage("make the test suite green")
@@ -126,7 +135,7 @@ test("the state of a session is written when a loop reaches level 3", async () =
 })
 
 test("the state of a session is kept as a record once the restart is done", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
   try {
     const { run, userMessage } = await host({}, directory)
     await userMessage("make the test suite green")
@@ -135,7 +144,11 @@ test("the state of a session is kept as a record once the restart is done", asyn
     await run("bash", { command: "npm test" })
     await run("bash", { command: "npm test" })
     await run("bash", { command: "npm test" })
-    await tick()
+    const before = await readFile(statePath(directory, "s1"), "utf8")
+    await until(
+      async () => (await readFile(statePath(directory, "s1"), "utf8")) !== before,
+      "the restart to rewrite the state",
+    )
 
     const raw = JSON.parse(await readFile(statePath(directory, "s1"), "utf8"))
     assert.deepEqual(raw.slate, [])
@@ -147,17 +160,18 @@ test("the state of a session is kept as a record once the restart is done", asyn
 })
 
 test("the state is read back when the memory of the plugin is gone", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
   try {
     const first = await host({}, directory, true)
     await loop(first)
-    await tick()
+    await until(() => first.interrupts.length === 1, "the first host to abort its turn")
 
     const second = await host({}, directory)
     await second.idle("s1")
+    await until(() => second.prompts.length === 1, "the restart to be injected")
     assert.equal(second.prompts.length, 1)
     assert.equal(second.prompts[0]?.sessionID, "s1")
-    assert.match(second.prompts[0]?.text ?? "", /\[loop-unblock\]/)
+    assert.match(second.prompts[0]?.text ?? "", /\[unloop\]/)
     assert.match(second.prompts[0]?.text ?? "", /Goal: make the test suite green/)
     assert.match(second.prompts[0]?.text ?? "", /npm test/)
   } finally {
@@ -166,7 +180,7 @@ test("the state is read back when the memory of the plugin is gone", async () =>
 })
 
 test("the restart of the same session is the default", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
   try {
     const { run, userMessage, prompts, created } = await host({}, directory)
     await userMessage("make the test suite green")
@@ -175,7 +189,7 @@ test("the restart of the same session is the default", async () => {
     await run("bash", { command: "npm test" })
     await run("bash", { command: "npm test" })
     await run("bash", { command: "npm test" })
-    await tick()
+    await until(() => prompts.length === 1, "the restart to be injected")
 
     assert.equal(created.length, 0)
     assert.equal(prompts.length, 1)
@@ -186,7 +200,7 @@ test("the restart of the same session is the default", async () => {
 })
 
 test("a fresh session takes the place of the restart of the same session", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
   try {
     const { run, userMessage, prompts, created, interrupts } = await host(
       { freshContextRelaunch: true },
@@ -198,7 +212,7 @@ test("a fresh session takes the place of the restart of the same session", async
     await run("bash", { command: "npm test" })
     await run("bash", { command: "npm test" })
     await run("bash", { command: "npm test" })
-    await tick()
+    await until(() => created.length === 1 && prompts.length === 1, "the fresh session to be prompted")
 
     assert.deepEqual(interrupts, ["s1"])
     assert.equal(created.length, 1)
@@ -220,7 +234,7 @@ test("the state falls back to the storage when the project directory is not know
   await run("bash", { command: "npm test" })
   await run("bash", { command: "npm test" })
   await run("bash", { command: "npm test" })
-  await tick()
+  await until(() => storage.has("relaunch/s1"), "the state to reach the storage")
 
   const stored = storage.get("relaunch/s1")
   assert.ok(stored)
@@ -231,7 +245,7 @@ test("the state falls back to the storage when the project directory is not know
 })
 
 test("the state file of a session is written and read", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "loop-unblock-"))
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
   try {
     const engine = new LoopUnblock()
     engine.noteUserMessage("s1", "fix the tests")
@@ -259,5 +273,5 @@ test("a text that is not a state is not a state", () => {
 })
 
 test("the name of a session cannot leave the state directory", () => {
-  assert.equal(statePath("/tmp/project", "../../etc/passwd"), "/tmp/project/.loop-unblock/.._.._etc_passwd.json")
+  assert.equal(statePath("/tmp/project", "../../etc/passwd"), "/tmp/project/.unloop/.._.._etc_passwd.json")
 })
