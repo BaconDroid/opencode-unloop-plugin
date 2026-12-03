@@ -21,6 +21,31 @@ export function storageKey(sessionID: string): string {
   return `relaunch/${sessionID}`
 }
 
+/**
+ * The key the goal of the last user message is kept under. A reload of the
+ * plugin rebuilds its memory, and the restart that follows reads the goal back
+ * from here.
+ */
+export function goalKey(sessionID: string): string {
+  return `goal/${sessionID}`
+}
+
+/** The goal of a session, if the value under the goal key holds one. */
+export function goalFromValue(value: unknown): { goal: string; at: number } | undefined {
+  let record: unknown = value
+  if (typeof record === "string") {
+    try {
+      record = JSON.parse(record)
+    } catch {
+      return undefined
+    }
+  }
+  if (typeof record !== "object" || record === null || Array.isArray(record)) return undefined
+  const stored = record as Record<string, unknown>
+  if (typeof stored.goal !== "string" || stored.goal.length === 0) return undefined
+  return { goal: stored.goal, at: typeof stored.at === "number" ? stored.at : 0 }
+}
+
 /** The name of the file of a session: no path can leave the state directory. */
 export function stateName(sessionID: string): string {
   const safe = sessionID.replace(/[^A-Za-z0-9._-]/g, "_")

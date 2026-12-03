@@ -111,7 +111,11 @@ export type LoopState = {
 
 /** A repeated region of the context, and the text that marks it. */
 export type PoisonMark = {
-  /** The text that starts the repeated region. Empty once it was pruned. */
+  /**
+   * The text that starts the repeated region. A mark keeps its fingerprint for
+   * as long as the loop state lives: every request of the loop holds the same
+   * repeated output again, and a text that is already cut holds no fingerprint.
+   */
   fingerprint: string
   /** The call the repeated output belongs to. */
   label: string
@@ -487,22 +491,26 @@ export function jaccard(a: Set<string>, b: Set<string>): number {
 /**
  * Cuts the repeated region out of the messages of a context: the text that
  * holds the fingerprint is truncated there and the marker takes its place.
- * Returns the number of regions that were cut.
+ * Every occurrence of every mark is cut, in every text of the context, until
+ * none is left. The marks keep their fingerprints, so the next request of the
+ * loop is cut the same way; a text that is already cut holds no fingerprint
+ * and is left alone. Returns the number of regions that were cut.
  */
 export function prunePoisonedText(messages: unknown[], marks: PoisonMark[], marker: string): number {
   if (marks.length === 0) return 0
   let pruned = 0
-  const seen = new Set<string>()
   const cut = (text: string): string => {
     let out = text
     for (const mark of marks) {
-      if (seen.has(mark.sig) || !mark.fingerprint) continue
-      const index = out.lastIndexOf(mark.fingerprint)
-      if (index < 0) continue
-      out = out.slice(0, index) + marker
-      mark.fingerprint = ""
-      seen.add(mark.sig)
-      pruned += 1
+      const fingerprint = mark.fingerprint
+      // A marker that held a fingerprint would put it back after every cut.
+      if (!fingerprint || marker.includes(fingerprint)) continue
+      for (;;) {
+        const index = out.lastIndexOf(fingerprint)
+        if (index < 0) break
+        out = out.slice(0, index) + marker
+        pruned += 1
+      }
     }
     return out
   }
@@ -667,6 +675,7 @@ export class LoopUnblock {
       session.attempts.clear()
       session.consecutiveFailures = 0
       session.failures = []
+      session.poison = []
       session.serial = false
       session.lastProgressAt = this.now()
       return
@@ -680,20 +689,27 @@ export class LoopUnblock {
     else if (status === "completed") this.clearFailures(session)
   }
 
-  /** A new user message: the budget of automatic restarts and the levels start over. */
-  noteUserMessage(sessionID: string, goal?: string): void {
+  /**
+   * A new user message: the budget of automatic restarts and the levels start
+   * over. Returns the goal the session keeps, so a host can keep it where a
+   * reload of the plugin still finds it.
+   */
+  noteUserMessage(sessionID: string, goal?: string): string | undefined {
     const session = this.session(sessionID)
     session.relaunches = 0
     session.attempts.clear()
     session.consecutiveFailures = 0
     session.failures = []
+    session.poison = []
     session.lastProgressAt = this.now()
     session.tokenBaseline = session.tokens
     session.interventions = 0
     session.reasoning = { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [] }
     session.serial = false
     this.clearLive(sessionID)
-    if (goal) session.goal = truncate(goal, 500)
+    if (!goal) return undefined
+    session.goal = truncate(goal, 500)
+    return session.goal
   }
 
   /** The session is idle: the calls left behind by an aborted turn are gone. */
@@ -848,12 +864,12 @@ export class LoopUnblock {
     session.lastSteerAt = -1
   }
 
-  /** The repeated regions of the context of a session that are still to be pruned. */
+  /** The repeated regions of the context of a session, as long as its loop state lives. */
   poisonMarks(sessionID: string): PoisonMark[] {
     return this.sessions.get(sessionID)?.poison ?? []
   }
 
-  /** Drops the regions that were pruned, so they are not pruned twice. */
+  /** Forgets the repeated regions of a session. */
   clearPoisonMarks(sessionID: string): void {
     const session = this.sessions.get(sessionID)
     if (session) session.poison = []
@@ -1008,10 +1024,11 @@ export class LoopUnblock {
 
   private markPoison(session: Session, cycle: Cycle): void {
     if (!this.pruneEnabled) return
-    const entry = cycle.entries[0]
-    if (!entry || !entry.head) return
-    if (session.poison.some((mark) => mark.sig === entry.sig)) return
-    session.poison.push({ fingerprint: entry.head, label: entry.label, sig: entry.sig })
+    for (const entry of cycle.entries) {
+      if (!entry.head) continue
+      if (session.poison.some((mark) => mark.sig === entry.sig)) continue
+      session.poison.push({ fingerprint: entry.head, label: entry.label, sig: entry.sig })
+    }
   }
 
   private pushFailure(session: Session, entry: Entry): void {

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import plugin, { RESTART_WAIT_TIMEOUT_MS } from "../src/index.ts"
-import { stateFromValue, storageKey } from "../src/state.ts"
+import { RELAUNCH_MARKER } from "../src/loop-unblock.ts"
+import { goalFromValue, goalKey, stateFromValue, storageKey } from "../src/state.ts"
 import { captureStderr } from "./stderr.ts"
 
 type Hook = (event: never) => Promise<void> | void
@@ -261,6 +262,42 @@ test("two ends of turn for the same restart produce a single prompt", async () =
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0]?.sessionID, "s1")
   assert.match(prompts[0]?.text ?? "", /npm test/)
+})
+
+test("the goal of the last user message survives a reload of the plugin", async () => {
+  const storage = new Map<string, unknown>()
+  const first = await host({ storage })
+  await first.userMessage("make the test suite green")
+
+  const second = await host({ storage })
+  for (let i = 0; i < 5; i++) await second.run("bash", { command: "npm test" })
+  await tick()
+
+  assert.equal(second.prompts.length, 1)
+  assert.match(second.prompts[0]?.text ?? "", /Goal: make the test suite green/)
+})
+
+test("without a storage the restart keeps the placeholder goal", async () => {
+  const { run, prompts } = await host()
+  for (let i = 0; i < 5; i++) await run("bash", { command: "npm test" })
+  await tick()
+
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0]?.text ?? "", /Goal: \(the goal of the current user message\)/)
+})
+
+test("a relaunch prompt does not overwrite the stored goal", async () => {
+  const storage = new Map<string, unknown>()
+  const first = await host({ storage })
+  await first.userMessage("make the test suite green")
+  await first.userMessage(RELAUNCH_MARKER + " Your previous approach was looping. Drop it.")
+  assert.equal(goalFromValue(storage.get(goalKey("s1")))?.goal, "make the test suite green")
+
+  const second = await host({ storage })
+  for (let i = 0; i < 5; i++) await second.run("bash", { command: "npm test" })
+  await tick()
+
+  assert.match(second.prompts[0]?.text ?? "", /Goal: make the test suite green/)
 })
 
 test("a second user message gives the restart budget back", async () => {

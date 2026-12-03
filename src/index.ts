@@ -11,10 +11,10 @@
  */
 import type { Plugin } from "@opencode/plugin"
 import { LoopUnblock, RELAUNCH_MARKER, prunePoisonedText, relaunchText } from "./loop-unblock.ts"
-import type { LoopState, ReasoningLoop } from "./loop-unblock.ts"
+import type { LoopState, Pending, ReasoningLoop } from "./loop-unblock.ts"
 import { unloopFailure } from "./log.ts"
 import { readOptions } from "./options.ts"
-import { parseState, readState, stateFromValue, storageKey, writeState } from "./state.ts"
+import { goalFromValue, goalKey, parseState, readState, stateFromValue, storageKey, writeState } from "./state.ts"
 
 type Context = Parameters<Plugin.Plugin["setup"]>[0]
 
@@ -77,7 +77,8 @@ const plugin: Plugin.Plugin = {
     await ctx.session.hook("prompt", async (event) => {
       const text = event.prompt?.text ?? ""
       if (!text || text.includes(RELAUNCH_MARKER)) return
-      engine.noteUserMessage(event.sessionID, text)
+      const goal = engine.noteUserMessage(event.sessionID, text)
+      if (goal) await saveGoal(ctx, event.sessionID, goal)
     })
 
     if (options.pruneEnabled) {
@@ -85,9 +86,7 @@ const plugin: Plugin.Plugin = {
         const marks = engine.poisonMarks(event.sessionID)
         if (marks.length === 0) return
         try {
-          if (prunePoisonedText(event.messages, marks, PRUNE_MARKER) > 0) {
-            engine.clearPoisonMarks(event.sessionID)
-          }
+          prunePoisonedText(event.messages, marks, PRUNE_MARKER)
         } catch {}
       })
     }
@@ -226,6 +225,29 @@ async function loadState(
   }
 }
 
+/**
+ * Keeps the goal of the last user message where a reload of the plugin still
+ * finds it: the plugin is rebuilt on every file change of its own install, and
+ * the restart that follows would otherwise read an empty memory.
+ */
+async function saveGoal(ctx: Context, sessionID: string, goal: string): Promise<void> {
+  const storage = storageOf(ctx)
+  if (!storage) return
+  try {
+    await storage.set(goalKey(sessionID), { goal, at: Date.now() })
+  } catch {}
+}
+
+async function loadGoal(ctx: Context, sessionID: string): Promise<string | undefined> {
+  const storage = storageOf(ctx)
+  if (!storage) return undefined
+  try {
+    return goalFromValue(await storage.get(goalKey(sessionID)))?.goal
+  } catch {
+    return undefined
+  }
+}
+
 async function abortTurn(ctx: Context, sessionID: string): Promise<void> {
   try {
     await ctx.session.interrupt({ sessionID })
@@ -323,6 +345,12 @@ async function performRestart(
 
 type Plan = { text: string; stamp: number }
 
+/**
+ * The restart to send and the stamp that tells it apart from the last one. The
+ * memory of the plugin goes first, then the state on disk. A pending restart
+ * that lost its goal, because the plugin was reloaded, takes the goal of the
+ * last user message from the storage.
+ */
 async function planRestart(
   ctx: Context,
   engine: LoopUnblock,
@@ -330,11 +358,15 @@ async function planRestart(
   sessionID: string,
 ): Promise<Plan | undefined> {
   const relaunch = engine.takeRelaunch(sessionID)
-  if (relaunch && relaunch.slate.length > 0) return { text: relaunch.text, stamp: relaunch.updatedAt }
-  const state = await loadState(ctx, directory, sessionID)
-  if (state && state.slate.length > 0) return { text: relaunchText(state), stamp: state.updatedAt }
-  if (relaunch) return { text: relaunch.text, stamp: relaunch.updatedAt }
-  return undefined
+  const state =
+    relaunch && relaunch.slate.length > 0 ? undefined : await loadState(ctx, directory, sessionID)
+  const pending: Pending | undefined = state && state.slate.length > 0 ? state : relaunch
+  if (!pending) return undefined
+  const goal = pending.goal ?? (await loadGoal(ctx, sessionID))
+  return {
+    text: relaunchText({ goal, slate: pending.slate, updatedAt: pending.updatedAt }),
+    stamp: pending.updatedAt,
+  }
 }
 
 /** True when this restart was not done yet. */
