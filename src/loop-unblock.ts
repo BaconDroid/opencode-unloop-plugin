@@ -214,6 +214,8 @@ const DEFAULT_MAX_RELAUNCHES = 2
 const DEFAULT_MAX_TURN_MINUTES = 30
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 10
 const DEFAULT_MAX_TOKENS_PER_TURN = 0
+/** The failed calls the slate keeps: the newest ones, so a session that never succeeds stays bounded. */
+const MAX_FAILURES = 50
 const MAX_PERIOD = 3
 
 const DEFAULT_REASONING_THRESHOLD = 0.6
@@ -431,16 +433,16 @@ export function slateFor(journal: Entry[], cycle: Cycle): string[] {
 
 /** One line per distinct failed call, with how often it failed. */
 function failureSlate(failures: Entry[]): string[] {
-  const seen = new Set<string>()
-  const lines: string[] = []
+  const counted = new Map<string, { entry: Entry; count: number }>()
   for (const entry of failures) {
     const key = entry.sig + ":" + entry.result
-    if (seen.has(key)) continue
-    seen.add(key)
-    const count = failures.filter((other) => other.sig === entry.sig && other.result === entry.result).length
-    lines.push(`- ${entry.label} > ${entry.summary} (${count}x)`)
+    const seen = counted.get(key)
+    if (seen) seen.count += 1
+    else counted.set(key, { entry, count: 1 })
   }
-  return lines
+  return [...counted.values()].map(
+    ({ entry, count }) => `- ${entry.label} > ${entry.summary} (${count}x)`,
+  )
 }
 
 /** Every token the host counted, cache reads and writes included. */
@@ -833,6 +835,17 @@ export class LoopUnblock {
     return true
   }
 
+  /**
+   * Gives a claimed intervention back: the steer never reached the model, so it
+   * must not spend the budget that the loop levels escalate on.
+   */
+  releaseReasoningIntervention(sessionID: string): void {
+    const session = this.session(sessionID)
+    if (session.interventions > 0) session.interventions -= 1
+    if (session.relaunches > 0) session.relaunches -= 1
+    session.lastSteerAt = -1
+  }
+
   /** The repeated regions of the context of a session that are still to be pruned. */
   poisonMarks(sessionID: string): PoisonMark[] {
     return this.sessions.get(sessionID)?.poison ?? []
@@ -979,6 +992,7 @@ export class LoopUnblock {
 
   private pushFailure(session: Session, entry: Entry): void {
     session.failures.push(entry)
+    if (session.failures.length > MAX_FAILURES) session.failures.shift()
     session.consecutiveFailures += 1
   }
 

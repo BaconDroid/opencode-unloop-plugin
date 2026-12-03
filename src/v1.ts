@@ -8,6 +8,7 @@
  * reports the failures.
  */
 import type { Hooks, PluginInput, PluginOptions } from "@opencode-ai/plugin"
+import { unloopFailure } from "./log.ts"
 import { LoopUnblock, RELAUNCH_MARKER } from "./loop-unblock.ts"
 import { readOptions } from "./options.ts"
 
@@ -99,7 +100,9 @@ export const LoopUnblockV1 = async (
 async function abortTurn(client: PluginInput["client"], sessionID: string): Promise<void> {
   try {
     await client.session.abort({ path: { id: sessionID } })
-  } catch {}
+  } catch (error) {
+    unloopFailure("the interruption of session " + sessionID + " failed", error)
+  }
 }
 
 export default LoopUnblockV1

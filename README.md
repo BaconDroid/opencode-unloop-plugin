@@ -121,8 +121,12 @@ more window of the same size.
   again: a long turn with many steps spends millions of tokens without being
   wrong. Set a number that fits your model.
 - The budgets never block `sleep`, `watch` and `tail -f`.
-- OpenCode 1.x has no options for plugins in its config, so the `v1` entry
-  keeps the defaults.
+- OpenCode 1.x takes the options of a plugin as a `[package, options]` tuple,
+  so the `v1` entry reads them this way:
+
+  ```json
+  { "plugin": [["opencode-unloop-plugin/v1", { "maxRelaunches": 2 }]] }
+  ```
 
 ## What it never blocks
 
@@ -248,6 +252,8 @@ was already tried and does not run the same call again after the summary: the
 | Option | Default | What it does |
 |---|---|---|
 | `maxRelaunches` | 2 | the restarts one user message may spend |
+| `maxSessions` | 200 | the sessions remembered in memory; the least recently active one is dropped first |
+| `window` | 30 | the calls of a session the loop detection keeps |
 | `freshContextRelaunch` | false | the level-3 restart starts a new session instead of the same one |
 | `pruneEnabled` | false | the repeated output is cut out of the context of a loop that reached level 3 |
 | `reasoningLoop.enabled` | true | the reasoning-loop guard |
@@ -285,7 +291,8 @@ OpenCode 1.x uses the older plugin API: point `plugin` at `opencode-unloop-plugi
 
 ## Limits
 
-- It remembers the last 30 calls of up to 200 sessions, in memory only.
+- It remembers the last `window` calls (30) of up to `maxSessions` sessions
+  (200), in memory only.
 - A file edit is recognised by the tool name (`edit`, `write`, `patch`, ...); a
   file written by a shell command is not noticed.
 - It relies on OpenCode 2.x's `tool.hook("execute.before" | "execute.after")`
@@ -407,6 +414,18 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+The shipped declarations import types from `@opencode/plugin` (the 2.x line)
+and `@opencode-ai/plugin` (the 1.x line). Both are peer dependencies, so npm
+installs them for you. The shipped JavaScript never imports either at runtime -
+only the types do. On a package manager that does not auto-install peers,
+install the one matching your OpenCode line.
+
+Typechecking this package itself is clean with `skipLibCheck: false`. The
+upstream SDK declarations are not: they need `@types/node`, and
+`@opencode/plugin` pulls in `@ai-sdk/provider`, which needs
+`@types/json-schema`. With `skipLibCheck: true` - the usual default - none of
+that appears.
 
 ## Credits
 

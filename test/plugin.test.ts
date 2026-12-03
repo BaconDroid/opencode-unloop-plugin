@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import plugin from "../src/index.ts"
+import { captureStderr } from "./stderr.ts"
 
 type Hook = (event: never) => Promise<void> | void
 
@@ -8,11 +9,12 @@ type HostOptions = {
   hangWait?: boolean
   parents?: Record<string, string>
   getFails?: boolean
+  interruptFails?: boolean
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
-async function host({ hangWait = false, parents = {}, getFails = false }: HostOptions = {}) {
+async function host({ hangWait = false, parents = {}, getFails = false, interruptFails = false }: HostOptions = {}) {
   const hooks: Record<string, Hook> = {}
   const prompts: { sessionID: string; text: string }[] = []
   const interrupts: string[] = []
@@ -25,7 +27,10 @@ async function host({ hangWait = false, parents = {}, getFails = false }: HostOp
     tool: { hook: async (name: string, callback: Hook) => void (hooks["tool." + name] = callback) },
     session: {
       hook: async (name: string, callback: Hook) => void (hooks["session." + name] = callback),
-      interrupt: async ({ sessionID }: { sessionID: string }) => void interrupts.push(sessionID),
+      interrupt: async ({ sessionID }: { sessionID: string }) => {
+        interrupts.push(sessionID)
+        if (interruptFails) throw new Error("the host refused the interruption")
+      },
       get: async ({ sessionID }: { sessionID: string }) => {
         parentLookups.push(sessionID)
         if (getFails) throw new Error("no such session: " + sessionID)
@@ -386,4 +391,28 @@ test("the parent of a session is looked up once", async () => {
   await start("bash", { command: "npm run build" }, "b")
 
   assert.deepEqual(parentLookups, ["a", "b"])
+})
+
+test("an interruption that fails is reported and the turn is still stopped", async () => {
+  const stderr = captureStderr()
+  try {
+    const { run, interrupts } = await host({ interruptFails: true })
+
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    assert.match(await run("bash", { command: "npm test" }), /stopped this turn/)
+    await tick()
+
+    assert.match(await run("bash", { command: "npm test" }), /what you need from the user/i)
+    await tick()
+
+    assert.deepEqual(interrupts, ["s1", "s1"])
+    const reported = stderr.lines.filter((line) => line.includes("failed"))
+    assert.equal(reported.length, 2)
+    assert.match(reported[0] ?? "", /\[unloop\] the interruption of session s1 failed/)
+  } finally {
+    stderr.restore()
+  }
 })

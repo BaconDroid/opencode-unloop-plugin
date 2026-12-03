@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-02)
 
 - A session whose `session.get` reports a parent runs as a subagent: at the third repetition it gets a report to its caller (what it already tried, what is blocking it, what it needs) instead of a restart, and from the fourth repetition on the turn is aborted. A subagent never spends the restart budget and is never prompted or restarted by the plugin, so its final message is what reaches the orchestrator. The parent is looked up once per session; a lookup that fails counts as an orchestrator. Orchestrator sessions keep their levels and their restarts.
 - Renames the user-visible brand to `unloop`: the plugin id, the relaunch and prune markers, the state directory `.unloop/`, the env var `UNLOOP_RECORD` and the messages the model reads. The package name `opencode-unloop-plugin` was already renamed.
@@ -19,7 +19,7 @@
 - Reads the token counts of a session from the `session.usage.updated` event of OpenCode 2.x, and the failures of a call from the `execute.after` status of 2.x and the `message.part.updated` event of 1.x.
 - Adds a JSONL replay harness that feeds recorded events through the core offline, and the recordings under `test/fixtures/`.
 - Names the call that repeats in the message of level 1 and says that the turn makes no progress.
-- Writes the state of a session to `<project>/.loop-unblock/<sessionID>.json` when a loop reaches level 3, and reads it back when the memory of the plugin is gone, so a restart that was pending survives a restart of OpenCode. The state falls back to the plugin storage under `relaunch/<sessionID>` when the project directory is not known.
+- Writes the state of a session to `<project>/.unloop/<sessionID>.json` when a loop reaches level 3, and reads it back when the memory of the plugin is gone, so a restart that was pending survives a restart of OpenCode. The state falls back to the plugin storage under `relaunch/<sessionID>` when the project directory is not known.
 - Adds `freshContextRelaunch` (off): the level-3 restart starts a new session and prompts it with the goal and the slate of the state file, instead of restarting the same session.
 - Detects a reasoning loop from the `session.reasoning.delta` events: the reasoning of one assistant message is cut into chunks, and three chunk pairs in a row that are 60% alike steer the model with a `session.synthetic` message. A turn may steer twice, the steers are five seconds apart, and every steer spends one unit of the restart budget, so a model that keeps looping runs into the level 3 and level 4 of the tool loop.
 - Adds `pruneEnabled` (off): the repeated output of a loop that reached level 3 is marked and cut out of the context of the next model request, with a short marker where it was.

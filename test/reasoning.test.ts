@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import plugin from "../src/index.ts"
 import { LoopUnblock } from "../src/loop-unblock.ts"
+import { captureStderr } from "./stderr.ts"
 
 type Hook = (event: never) => Promise<void> | void
 
@@ -9,7 +10,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
 const BLOCK = "alpha bravo charlie "
 
-async function host(options: Record<string, unknown> = {}) {
+async function host(options: Record<string, unknown> = {}, syntheticFails = false) {
   const hooks: Record<string, Hook> = {}
   const steers: { sessionID: string; text: string; delivery?: string; resume?: boolean }[] = []
   const queue: unknown[] = []
@@ -24,6 +25,7 @@ async function host(options: Record<string, unknown> = {}) {
       prompt: async () => {},
       synthetic: async (input: { sessionID: string; text: string; delivery?: string; resume?: boolean }) => {
         steers.push(input)
+        if (syntheticFails) throw new Error("the host refused the steer")
         return { id: "synthetic-1" }
       },
     },
@@ -160,6 +162,34 @@ test("a steering and a restart do not happen in the same breath", () => {
   assert.equal(third.kind === "block" ? third.level : 0, 2)
   assert.equal(engine.relaunchCount("s1"), 1)
   assert.equal(engine.takeRelaunch("s1"), undefined)
+})
+
+test("a released intervention gives the budget back", () => {
+  let clock = 0
+  const engine = new LoopUnblock({ now: () => clock })
+  assert.equal(engine.claimReasoningIntervention("s1"), true)
+  assert.equal(engine.relaunchCount("s1"), 1)
+
+  engine.releaseReasoningIntervention("s1")
+  assert.equal(engine.relaunchCount("s1"), 0)
+  assert.equal(engine.claimReasoningIntervention("s1"), true)
+  assert.equal(engine.claimReasoningIntervention("s1"), false)
+})
+
+test("a steer that fails does not spend the budget", async () => {
+  const stderr = captureStderr()
+  try {
+    const { reasoning, steers } = await host({ reasoningLoop: { chunkSize: 20 } }, true)
+    await reasoning(BLOCK.repeat(4))
+    assert.equal(steers.length, 1)
+    await reasoning(BLOCK.repeat(4))
+    assert.equal(steers.length, 2)
+    await reasoning(BLOCK.repeat(4))
+    assert.equal(steers.length, 3)
+    assert.match(stderr.lines.join(""), /\[unloop\] the reasoning steer of session s1 failed/)
+  } finally {
+    stderr.restore()
+  }
 })
 
 test("a repeated reasoning is steered with a synthetic message", async () => {

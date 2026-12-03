@@ -6,6 +6,7 @@ import { test } from "node:test"
 import plugin from "../src/index.ts"
 import { LoopUnblock } from "../src/loop-unblock.ts"
 import { parseState, readState, stateFromValue, statePath, writeState } from "../src/state.ts"
+import { captureStderr } from "./stderr.ts"
 
 type Hook = (event: never) => Promise<void> | void
 
@@ -13,14 +14,27 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
 async function until(check: () => boolean | Promise<boolean>, what: string, ms = 2000): Promise<void> {
   const deadline = Date.now() + ms
-  for (;;) {
-    if (await check()) return
-    if (Date.now() > deadline) throw new Error("timed out waiting for " + what)
-    await new Promise((resolve) => setTimeout(resolve, 5))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("timed out waiting for " + what)), ms)
+  })
+  try {
+    for (;;) {
+      if (await Promise.race([check(), timeout])) return
+      if (Date.now() > deadline) throw new Error("timed out waiting for " + what)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+  } finally {
+    clearTimeout(timer)
   }
 }
 
-async function host(options: Record<string, unknown> = {}, directory?: string, hangWait = false) {
+async function host(
+  options: Record<string, unknown> = {},
+  directory?: string,
+  hangWait = false,
+  promptFails = false,
+) {
   const hooks: Record<string, Hook> = {}
   const prompts: { sessionID: string; text: string }[] = []
   const interrupts: string[] = []
@@ -43,7 +57,10 @@ async function host(options: Record<string, unknown> = {}, directory?: string, h
       wait: async () => {
         if (hangWait) await new Promise(() => {})
       },
-      prompt: async ({ sessionID, text }: { sessionID: string; text: string }) => void prompts.push({ sessionID, text }),
+      prompt: async ({ sessionID, text }: { sessionID: string; text: string }) => {
+        if (promptFails) throw new Error("the host refused the prompt")
+        prompts.push({ sessionID, text })
+      },
       create: async (input: unknown) => {
         created.push(input)
         return { id: "fresh-1" }
@@ -103,6 +120,38 @@ async function loop(session: Awaited<ReturnType<typeof host>>) {
   await session.run("bash", { command: "npm test" })
   return session.run("bash", { command: "npm test" })
 }
+
+test("until ends a check that never settles with its timeout", async () => {
+  await assert.rejects(
+    until(() => new Promise<boolean>(() => {}), "the stuck check", 40),
+    /timed out waiting for the stuck check/,
+  )
+})
+
+test("a restart whose prompt fails keeps the slate and reports the failure", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
+  const stderr = captureStderr()
+  try {
+    const { run, userMessage } = await host({}, directory, false, true)
+    await userMessage("make the test suite green")
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    const blocked = await run("bash", { command: "npm test" })
+    assert.match(blocked, /stopped this turn/)
+
+    await until(() => stderr.lines.some((line) => line.includes("[unloop]")), "the failure to be reported")
+    assert.match(stderr.lines.join(""), /\[unloop\] the restart of session s1 failed/)
+
+    const raw = JSON.parse(await readFile(statePath(directory, "s1"), "utf8"))
+    assert.deepEqual(raw.slate, ["- bash `npm test` > same output (2x)"])
+    assert.equal(raw.goal, "make the test suite green")
+  } finally {
+    stderr.restore()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 test("the state of a session is written when a loop reaches level 3", async () => {
   const directory = await mkdtemp(join(tmpdir(), "unloop-"))

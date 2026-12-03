@@ -12,6 +12,7 @@
 import type { Plugin } from "@opencode/plugin"
 import { LoopUnblock, RELAUNCH_MARKER, prunePoisonedText, relaunchText } from "./loop-unblock.ts"
 import type { LoopState, ReasoningLoop } from "./loop-unblock.ts"
+import { unloopFailure } from "./log.ts"
 import { readOptions } from "./options.ts"
 import { parseState, readState, stateFromValue, storageKey, writeState } from "./state.ts"
 
@@ -122,7 +123,10 @@ const plugin: Plugin.Plugin = {
               delivery: "steer",
               resume: true,
             })
-          } catch {}
+          } catch (error) {
+            engine.releaseReasoningIntervention(data.sessionID)
+            unloopFailure("the reasoning steer of session " + data.sessionID + " failed", error)
+          }
           continue
         }
         const sessionID = event.data?.sessionID
@@ -223,7 +227,9 @@ async function loadState(
 async function abortTurn(ctx: Context, sessionID: string): Promise<void> {
   try {
     await ctx.session.interrupt({ sessionID })
-  } catch {}
+  } catch (error) {
+    unloopFailure("the interruption of session " + sessionID + " failed", error)
+  }
 }
 
 /**
@@ -266,9 +272,9 @@ async function performRestart(
   if (engine.usesFreshContext) {
     const fresh = await createSession(ctx, agent)
     if (!fresh) return
-    await promptText(ctx, fresh, plan.text)
+    if (!(await promptText(ctx, fresh, plan.text))) return
   } else {
-    await promptText(ctx, sessionID, plan.text)
+    if (!(await promptText(ctx, sessionID, plan.text))) return
   }
   await consumeState(ctx, directory, sessionID)
 }
@@ -296,10 +302,19 @@ function claim(handled: Map<string, number>, sessionID: string, stamp: number): 
   return true
 }
 
-async function promptText(ctx: Context, sessionID: string, text: string): Promise<void> {
+/**
+ * Asks the session again. False when the host refused the prompt: the turn was
+ * already aborted and no restart arrived, so the slate of the restart must stay
+ * where it is instead of being emptied.
+ */
+async function promptText(ctx: Context, sessionID: string, text: string): Promise<boolean> {
   try {
     await ctx.session.prompt({ sessionID, text })
-  } catch {}
+    return true
+  } catch (error) {
+    unloopFailure("the restart of session " + sessionID + " failed", error)
+    return false
+  }
 }
 
 /**

@@ -162,6 +162,20 @@ test("a successful call ends the streak of failures", () => {
   assert.equal(unblock.before("s1", call("bash", { command: "npm run bench" })).kind, "block")
 })
 
+test("the slate of failures keeps the 50 most recent", () => {
+  const unblock = new LoopUnblock({ maxConsecutiveFailures: 60 })
+  for (let step = 1; step <= 60; step++) {
+    unblock.after("s1", call("bash", { command: `step ${step}` }), `FAIL ${step}`, "error")
+  }
+
+  const verdict = unblock.before("s1", call("bash", { command: "step 61" }))
+  assert.equal(verdict.kind, "block")
+  const slate = verdict.kind === "block" ? verdict.slate : []
+  assert.equal(slate.length, 50)
+  assert.match(slate[0] ?? "", /step 11/)
+  assert.match(slate[49] ?? "", /step 60/)
+})
+
 test("a budget spends the restart budget that the loop levels spend", () => {
   const unblock = new LoopUnblock({ maxConsecutiveFailures: 1 })
   const one = call("bash", { command: "npm test" })

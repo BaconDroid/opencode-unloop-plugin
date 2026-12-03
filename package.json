@@ -1,6 +1,6 @@
 {
   "name": "opencode-unloop-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "OpenCode plugin that unblocks a model stuck in a repeated tool-call loop: it grades the repetition, breaks it with a slate of what was tried, and restarts the turn",
   "type": "module",
   "main": "./dist/index.js",
@@ -13,7 +13,8 @@
     "./v1": {
       "types": "./dist/v1.d.ts",
       "import": "./dist/v1.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
@@ -22,7 +23,8 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/fix-declarations.mjs",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test test/*.test.ts",
     "check": "npm run typecheck && npm test"
@@ -38,6 +40,10 @@
     "node": ">=22.18"
   },
   "license": "MIT",
+  "peerDependencies": {
+    "@opencode-ai/plugin": "^1.19.6",
+    "@opencode/plugin": "^2.4.3"
+  },
   "devDependencies": {
     "@opencode-ai/plugin": "1.19.6",
     "@opencode/plugin": "2.4.3",

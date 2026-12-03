@@ -1,19 +1,23 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import LoopUnblockV1 from "../src/v1.ts"
+import { captureStderr } from "./stderr.ts"
 
 type Hook = (...args: never[]) => Promise<void> | void
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
-async function host() {
+async function host({ abortFails = false }: { abortFails?: boolean } = {}) {
   const hooks: Record<string, Hook> = {}
   const aborts: string[] = []
   const prompts: { id: string; text: string }[] = []
 
   const client = {
     session: {
-      abort: async ({ path }: { path: { id: string } }) => void aborts.push(path.id),
+      abort: async ({ path }: { path: { id: string } }) => {
+        aborts.push(path.id)
+        if (abortFails) throw new Error("the host refused the interruption")
+      },
       promptAsync: async ({ path, body }: { path: { id: string }; body: { parts: { text?: string }[] } }) => {
         prompts.push({ id: path.id, text: body.parts.map((part) => part.text ?? "").join("") })
       },
@@ -98,6 +102,25 @@ test("the 1.x adapter counts a call that is still running as a repetition", asyn
   const { start } = await host()
   assert.equal(await start("bash", { command: "npm test" }), "ran")
   assert.match(await start("bash", { command: "npm test" }), /^BLOCKED/)
+})
+
+test("the 1.x adapter reports an interruption that fails", async () => {
+  const stderr = captureStderr()
+  try {
+    const { run, userMessage } = await host({ abortFails: true })
+    await userMessage("make the test suite green")
+
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    await run("bash", { command: "npm test" })
+    assert.match(await run("bash", { command: "npm test" }), /stopped this turn/)
+    await tick()
+
+    assert.match(stderr.lines.join(""), /\[unloop\] the interruption of session s1 failed/)
+  } finally {
+    stderr.restore()
+  }
 })
 
 test("the 1.x adapter keeps the slate of the loop in a compaction", async () => {
