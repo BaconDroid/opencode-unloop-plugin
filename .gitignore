@@ -2,3 +2,5 @@ node_modules
 dist
 *.tsbuildinfo
 .unloop/
+e2e/
+plan-loop-unblock.md
