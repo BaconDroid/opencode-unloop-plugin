@@ -10,7 +10,11 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
 const BLOCK = "alpha bravo charlie "
 
-async function host(options: Record<string, unknown> = {}, syntheticFails = false) {
+async function host(
+  options: Record<string, unknown> = {},
+  syntheticFails = false,
+  hangingSessions: string[] = [],
+) {
   const hooks: Record<string, Hook> = {}
   const steers: { sessionID: string; text: string; delivery?: string; resume?: boolean }[] = []
   const queue: unknown[] = []
@@ -25,6 +29,7 @@ async function host(options: Record<string, unknown> = {}, syntheticFails = fals
       prompt: async () => {},
       synthetic: async (input: { sessionID: string; text: string; delivery?: string; resume?: boolean }) => {
         steers.push(input)
+        if (hangingSessions.includes(input.sessionID)) await new Promise(() => {})
         if (syntheticFails) throw new Error("the host refused the steer")
         return { id: "synthetic-1" }
       },
@@ -212,6 +217,18 @@ test("a turn is steered at most twice", async () => {
   assert.equal(steers.length, 1)
   await reasoning(BLOCK.repeat(4))
   assert.equal(steers.length, 1)
+})
+
+test("a steer that never settles does not stall the other sessions", async () => {
+  const { reasoning, steers } = await host({ reasoningLoop: { chunkSize: 20 } }, false, ["a"])
+
+  await reasoning(BLOCK.repeat(4), "a")
+  await reasoning(BLOCK.repeat(4), "b")
+
+  assert.deepEqual(
+    steers.map((steer) => steer.sessionID),
+    ["a", "b"],
+  )
 })
 
 test("the guard can be turned off in the config", async () => {

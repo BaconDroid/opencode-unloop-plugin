@@ -47,6 +47,82 @@ test("a call whose result changes is not a loop", () => {
   }
 })
 
+test("a call blocked while it runs continues its ladder once the journal shows the cycle", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  assert.equal(unblock.before("s1", bash, "c1").kind, "allow")
+  const first = unblock.before("s1", bash)
+  assert.equal(first.kind === "block" ? first.level : 0, 1)
+  assert.match(first.kind === "block" ? first.message : "", /already running/)
+
+  unblock.after("s1", bash, "same output")
+  const second = unblock.before("s1", bash)
+  assert.equal(second.kind === "block" ? second.level : 0, 2)
+
+  // The turn ends: the running call is gone and the journal holds the cycle.
+  unblock.noteIdle("s1")
+  unblock.after("s1", bash, "same output")
+  const third = unblock.before("s1", bash)
+  assert.equal(third.kind === "block" ? third.attempt : 0, 3)
+  assert.equal(third.kind === "block" ? third.level : 0, 3)
+  assert.deepEqual(
+    Object.keys(unblock.state("s1").attempts).filter((key) => key.startsWith("running:")),
+    [],
+  )
+})
+
+test("a cycle keeps its ladder when the same call is also seen as running", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  assert.equal(unblock.before("s1", bash, "c1").kind, "allow")
+  unblock.after("s1", bash, "same output")
+  unblock.after("s1", bash, "same output")
+
+  const first = unblock.before("s1", bash)
+  assert.equal(first.kind === "block" ? first.attempt : 0, 1)
+  const second = unblock.before("s1", bash)
+  assert.equal(second.kind === "block" ? second.attempt : 0, 2)
+  assert.equal(second.kind === "block" ? second.level : 0, 2)
+  assert.deepEqual(
+    Object.keys(unblock.state("s1").attempts).filter((key) => key.startsWith("running:")),
+    [],
+  )
+})
+
+test("the move to the cycle key never lowers a higher counter", () => {
+  const unblock = engine()
+  const bash = call("bash", { command: "npm test" })
+
+  // A child session: serial mode never starts there, so the running duplicate
+  // stays reachable once the ladder is past level 2.
+  unblock.noteChild("kid")
+  assert.equal(unblock.before("kid", bash, "c1").kind, "allow")
+  unblock.after("kid", bash, "same output")
+  const running = unblock.before("kid", bash)
+  assert.equal(running.kind === "block" ? running.attempt : 0, 1)
+
+  unblock.after("kid", bash, "same output")
+  const first = unblock.before("kid", bash)
+  assert.equal(first.kind === "block" ? first.attempt : 0, 2)
+  const second = unblock.before("kid", bash)
+  assert.equal(second.kind === "block" ? second.attempt : 0, 3)
+
+  unblock.after("kid", bash, "a different output")
+  const back = unblock.before("kid", bash)
+  assert.equal(back.kind === "block" ? back.attempt : 0, 1)
+
+  unblock.after("kid", bash, "same output")
+  unblock.after("kid", bash, "same output")
+  const migrated = unblock.before("kid", bash)
+  assert.equal(migrated.kind === "block" ? migrated.attempt : 0, 4)
+  assert.deepEqual(
+    Object.keys(unblock.state("kid").attempts).filter((key) => key.startsWith("running:")),
+    [],
+  )
+})
+
 test("an A, B, A, B cycle is detected with period 2", () => {
   const unblock = engine()
   const a = call("read", { filePath: "a.ts" })
@@ -62,6 +138,28 @@ test("an A, B, A, B cycle is detected with period 2", () => {
   assert.equal(verdict.kind === "block" ? verdict.period : 0, 2)
   assert.equal(verdict.kind === "block" ? verdict.level : 0, 1)
   assert.deepEqual(verdict.kind === "block" ? verdict.slate : [], ["- read a.ts > A (2x)", "- read b.ts > B (2x)"])
+})
+
+test("an A, B, A, B cycle escalates as one ladder", () => {
+  const unblock = engine()
+  const a = call("read", { filePath: "a.ts" })
+  const b = call("read", { filePath: "b.ts" })
+
+  unblock.after("s1", a, "A")
+  unblock.after("s1", b, "B")
+  unblock.after("s1", a, "A")
+  unblock.after("s1", b, "B")
+
+  const first = unblock.before("s1", a)
+  assert.equal(first.kind === "block" ? first.level : 0, 1)
+  const second = unblock.before("s1", a)
+  assert.equal(second.kind === "block" ? second.level : 0, 2)
+  const third = unblock.before("s1", a)
+  assert.equal(third.kind === "block" ? third.level : 0, 3)
+  assert.equal(third.kind === "block" ? third.period : 0, 2)
+  const fourth = unblock.before("s1", a)
+  assert.equal(fourth.kind === "block" ? fourth.attempt : 0, 4)
+  assert.equal(fourth.kind === "block" ? fourth.level : 0, 4)
 })
 
 test("an A, B, C, A, B, C cycle is detected with period 3", () => {
@@ -97,12 +195,26 @@ test("a cycle whose results differ is not a loop", () => {
 
 test("sleep, watch and tail -f are never blocked", () => {
   const unblock = engine()
-  for (const command of ["sleep 5", "watch -n1 ls", "tail -f log.txt"]) {
+  for (const command of ["sleep 5", "watch /f", "watch -n1 ls", "tail -f log.txt", "cd a && tail -f x"]) {
     const bash = call("bash", { command })
     for (let i = 0; i < 5; i++) {
       unblock.after("s1", bash, "same output")
       assert.equal(unblock.before("s1", bash).kind, "allow", command)
     }
+  }
+})
+
+test("a command that only looks like a poller is graded like any other call", () => {
+  for (const command of ["npm run sleep-test", "npm run tail -f", "rsleep 5"]) {
+    const unblock = engine()
+    const bash = call("bash", { command })
+    unblock.after("s1", bash, "same output")
+    unblock.after("s1", bash, "same output")
+    assert.equal(unblock.state("s1").journal.length, 2, command)
+
+    const verdict = unblock.before("s1", bash)
+    assert.equal(verdict.kind, "block", command)
+    assert.match(verdict.kind === "block" ? verdict.message : "", /use the result you already have/i, command)
   }
 })
 

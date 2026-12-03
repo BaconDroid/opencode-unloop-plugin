@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import plugin from "../src/index.ts"
+import plugin, { RESTART_WAIT_TIMEOUT_MS } from "../src/index.ts"
+import { stateFromValue, storageKey } from "../src/state.ts"
 import { captureStderr } from "./stderr.ts"
 
 type Hook = (event: never) => Promise<void> | void
@@ -10,11 +11,22 @@ type HostOptions = {
   parents?: Record<string, string>
   getFails?: boolean
   interruptFails?: boolean
+  storage?: Map<string, unknown>
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
-async function host({ hangWait = false, parents = {}, getFails = false, interruptFails = false }: HostOptions = {}) {
+const flush = async () => {
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+}
+
+async function host({
+  hangWait = false,
+  parents = {},
+  getFails = false,
+  interruptFails = false,
+  storage,
+}: HostOptions = {}) {
   const hooks: Record<string, Hook> = {}
   const prompts: { sessionID: string; text: string }[] = []
   const interrupts: string[] = []
@@ -43,6 +55,14 @@ async function host({ hangWait = false, parents = {}, getFails = false, interrup
       },
       prompt: async ({ sessionID, text }: { sessionID: string; text: string }) => void prompts.push({ sessionID, text }),
     },
+    ...(storage
+      ? {
+          storage: {
+            get: async (key: string) => storage.get(key),
+            set: async (key: string, value: unknown) => void storage.set(key, value),
+          },
+        }
+      : {}),
     event: {
       subscribe: (options?: { types?: string[] }) => ({
         async *[Symbol.asyncIterator]() {
@@ -99,7 +119,27 @@ async function host({ hangWait = false, parents = {}, getFails = false, interrup
     await turnEnded(sessionID, "session.idle")
   }
 
-  return { run, start, hooks, userMessage, idle, turnEnded, prompts, interrupts, waits, parentLookups }
+  async function endTurnTwice(sessionID = "s1") {
+    for (const id of ["e1", "e2"]) {
+      queue.push({ id, created: 0, type: "session.execution.succeeded", data: { sessionID } })
+    }
+    wake?.()
+    await tick()
+  }
+
+  return {
+    run,
+    start,
+    hooks,
+    userMessage,
+    idle,
+    turnEnded,
+    endTurnTwice,
+    prompts,
+    interrupts,
+    waits,
+    parentLookups,
+  }
 }
 
 test("a straight loop is blocked, then escalated, then the turn is aborted and restarted", async () => {
@@ -144,6 +184,83 @@ test("the restart waits for the session to go idle", async () => {
   await turnEnded()
   assert.equal(prompts.length, 1)
   assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
+})
+
+test("a wait that never settles still reaches the restart within the timeout", async (t) => {
+  const stderr = captureStderr()
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    const { run, prompts } = await host({ hangWait: true })
+    for (let i = 0; i < 5; i++) await run("bash", { command: "npm test" })
+
+    t.mock.timers.tick(0)
+    await flush()
+    assert.equal(prompts.length, 0)
+
+    t.mock.timers.tick(RESTART_WAIT_TIMEOUT_MS)
+    await flush()
+    assert.equal(prompts.length, 1)
+    assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
+    assert.match(stderr.lines.join(""), /did not go idle in 15000ms/)
+  } finally {
+    t.mock.timers.reset()
+    stderr.restore()
+  }
+})
+
+test("a wait that settles at once does not wait for the timeout", async (t) => {
+  const stderr = captureStderr()
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    const { run, prompts } = await host()
+    for (let i = 0; i < 5; i++) await run("bash", { command: "npm test" })
+
+    t.mock.timers.tick(0)
+    await flush()
+    assert.equal(prompts.length, 1)
+
+    t.mock.timers.tick(RESTART_WAIT_TIMEOUT_MS)
+    await flush()
+    assert.equal(prompts.length, 1)
+    assert.deepEqual(
+      stderr.lines.filter((line) => line.includes("did not go idle")),
+      [],
+    )
+  } finally {
+    t.mock.timers.reset()
+    stderr.restore()
+  }
+})
+
+test("a repeated end of turn does not restart a loop that was already restarted", async () => {
+  const storage = new Map<string, unknown>()
+  const { run, turnEnded, prompts } = await host({ storage })
+  for (let i = 0; i < 5; i++) await run("bash", { command: "npm test" })
+  await tick()
+  assert.equal(prompts.length, 1)
+  assert.deepEqual(stateFromValue(storage.get(storageKey("s1")))?.slate, [])
+
+  await turnEnded()
+  await turnEnded()
+  assert.equal(prompts.length, 1)
+})
+
+test("two ends of turn for the same restart produce a single prompt", async () => {
+  const storage = new Map<string, unknown>()
+  storage.set(storageKey("s1"), {
+    v: 1,
+    slate: ["- bash `npm test` > same output (2x)"],
+    journal: [],
+    attempts: {},
+    relaunches: 1,
+    updatedAt: 7,
+  })
+  const { endTurnTwice, prompts } = await host({ storage })
+
+  await endTurnTwice()
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0]?.sessionID, "s1")
+  assert.match(prompts[0]?.text ?? "", /npm test/)
 })
 
 test("a second user message gives the restart budget back", async () => {
@@ -196,8 +313,17 @@ test("the restart budget is two per user message", async () => {
 
 test("sleep, watch and tail -f are never blocked", async () => {
   const { run } = await host()
-  for (const command of ["sleep 5", "watch -n1 ls", "tail -f log.txt"]) {
+  for (const command of ["sleep 5", "watch /f", "watch -n1 ls", "tail -f log.txt", "cd a && tail -f x"]) {
     for (let i = 0; i < 5; i++) assert.equal(await run("bash", { command }), "ran", command)
+  }
+})
+
+test("a command that only looks like a poller is blocked like any other call", async () => {
+  for (const command of ["npm run sleep-test", "npm run tail -f", "rsleep 5"]) {
+    const { run } = await host()
+    assert.equal(await run("bash", { command }), "ran", command)
+    assert.equal(await run("bash", { command }), "ran", command)
+    assert.match(await run("bash", { command }), /^BLOCKED/, command)
   }
 })
 

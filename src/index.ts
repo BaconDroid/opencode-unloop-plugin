@@ -27,6 +27,9 @@ const PRUNE_MARKER = "\n[unloop] the repeated output above was cut to break the 
 
 const MAX_PARENT_LOOKUPS = 500
 
+/** How long a restart waits for the session to go idle before it goes ahead. */
+export const RESTART_WAIT_TIMEOUT_MS = 15_000
+
 const plugin: Plugin.Plugin = {
   id: "unloop",
 
@@ -48,7 +51,11 @@ const plugin: Plugin.Plugin = {
       if (verdict.kind === "allow") return
       if (verdict.kind === "block" && verdict.level === 3) {
         await saveState(ctx, engine, directory, event.sessionID)
-        setTimeout(() => void restart(ctx, engine, directory, event.sessionID, handled, event.agent), 0)
+        setTimeout(() => {
+          void restart(ctx, engine, directory, event.sessionID, handled, event.agent).catch((error) =>
+            unloopFailure("the restart of session " + event.sessionID + " failed", error),
+          )
+        }, 0)
       } else if (verdict.kind === "block" && verdict.level === 4) {
         setTimeout(() => void abortTurn(ctx, event.sessionID), 0)
       }
@@ -116,23 +123,18 @@ const plugin: Plugin.Plugin = {
           const loop = engine.noteReasoning(data.sessionID, data.assistantMessageID, data.ordinal, data.delta)
           if (!loop) continue
           if (!engine.claimReasoningIntervention(data.sessionID)) continue
-          try {
-            await ctx.session.synthetic({
-              sessionID: data.sessionID,
-              text: steerText(loop),
-              delivery: "steer",
-              resume: true,
-            })
-          } catch (error) {
+          void steer(ctx, data.sessionID, steerText(loop)).catch((error) => {
             engine.releaseReasoningIntervention(data.sessionID)
             unloopFailure("the reasoning steer of session " + data.sessionID + " failed", error)
-          }
+          })
           continue
         }
         const sessionID = event.data?.sessionID
         if (!sessionID) continue
         engine.noteIdle(sessionID)
-        await performRestart(ctx, engine, directory, sessionID, handled)
+        void performRestart(ctx, engine, directory, sessionID, handled).catch((error) =>
+          unloopFailure("the restart of session " + sessionID + " failed", error),
+        )
       }
     })()
 
@@ -232,6 +234,11 @@ async function abortTurn(ctx: Context, sessionID: string): Promise<void> {
   }
 }
 
+/** Sends the steering message. The caller does not await it: a slow host must not delay the other sessions. */
+async function steer(ctx: Context, sessionID: string, text: string): Promise<void> {
+  await ctx.session.synthetic({ sessionID, text, delivery: "steer", resume: true })
+}
+
 /**
  * Restarts the turn. The same session is asked again, with the goal and the
  * slate of what was tried. With `freshContextRelaunch` a new session takes
@@ -246,10 +253,45 @@ async function restart(
   agent?: string,
 ): Promise<void> {
   await abortTurn(ctx, sessionID)
-  try {
-    await ctx.session.wait({ sessionID })
-  } catch {}
+  await waitForIdle(ctx, sessionID)
   await performRestart(ctx, engine, directory, sessionID, handled, agent)
+}
+
+/**
+ * Waits for the session to go idle, and no longer than the timeout: a wait
+ * that never settles would lose the restart silently. A wait that rejects is
+ * treated as settled, as it was before the timeout existed.
+ */
+async function waitForIdle(
+  ctx: Context,
+  sessionID: string,
+  ms: number = RESTART_WAIT_TIMEOUT_MS,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    let idle: Promise<void>
+    try {
+      idle = ctx.session.wait({ sessionID }).then(
+        () => undefined,
+        () => undefined,
+      )
+    } catch {
+      idle = Promise.resolve()
+    }
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        unloopFailure(
+          "the session " + sessionID + " did not go idle in " + ms + "ms, the restart goes ahead",
+          new Error("session.wait did not settle"),
+        )
+        resolve()
+      }, ms)
+      timer.unref?.()
+    })
+    await Promise.race([idle, timeout])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 /**
@@ -276,7 +318,7 @@ async function performRestart(
   } else {
     if (!(await promptText(ctx, sessionID, plan.text))) return
   }
-  await consumeState(ctx, directory, sessionID)
+  if (await consumeState(ctx, directory, sessionID)) handled.delete(sessionID)
 }
 
 type Plan = { text: string; stamp: number }
@@ -320,25 +362,29 @@ async function promptText(ctx: Context, sessionID: string, text: string): Promis
 /**
  * The state of a session keeps the slate of the restart that was pending. The
  * slate is empty once the restart was done: the rest of the state stays, as
- * the record of the loop.
+ * the record of the loop. False when the state could not be written, so the
+ * claim of this restart stays and a repeated end of turn cannot restart again.
  */
 async function consumeState(
   ctx: Context,
   directory: string | undefined,
   sessionID: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     if (directory) {
       const state = await readState(directory, sessionID)
       if (state) await writeState(directory, sessionID, { ...state, slate: [], updatedAt: Date.now() })
-      return
+      return true
     }
     const storage = storageOf(ctx)
-    if (!storage) return
+    if (!storage) return true
     const value = await storage.get(storageKey(sessionID))
     const state = typeof value === "string" ? parseState(value) : stateFromValue(value)
     if (state) await storage.set(storageKey(sessionID), { ...state, slate: [], updatedAt: Date.now() })
-  } catch {}
+    return true
+  } catch {
+    return false
+  }
 }
 
 async function createSession(ctx: Context, agent?: string): Promise<string | undefined> {

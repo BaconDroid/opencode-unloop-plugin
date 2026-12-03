@@ -263,9 +263,11 @@ const VOLATILE_FIELDS = new Set([
 
 const WRITE_TOOL = /(^|[_.-])(edit|multiedit|write|patch|apply_patch)$/i
 
-const EXEMPT_SLEEP = /(^|[\s;&|(])sleep\b/
-const EXEMPT_WATCH = /(^|[\s;&|(])watch\b/
-const EXEMPT_TAIL = /(^|[\s;&|(])tail\b[^;&|]*\s-f(\s|$)/
+// A poller is exempt only where a command starts: `npm run sleep-test` is work, not polling.
+const COMMAND_START = "(?:^|[;&|(])\\s*"
+const EXEMPT_SLEEP = new RegExp(COMMAND_START + "sleep(?![\\w-])")
+const EXEMPT_WATCH = new RegExp(COMMAND_START + "watch(?![\\w-])")
+const EXEMPT_TAIL = new RegExp(COMMAND_START + "tail(?![\\w-])[^;&|]*\\s-f(\\s|$)")
 
 function text(value: unknown): string {
   if (typeof value === "string") return value
@@ -900,13 +902,13 @@ export class LoopUnblock {
   }
 
   private cycleVerdict(session: Session, cycle: Cycle): Verdict {
-    const attempt = this.bump(session, cycleKey(cycle))
+    const attempt = this.bumpCycle(session, cycle)
     return this.block(session, attempt, slateFor(session.journal, cycle), cycle, false)
   }
 
   private duplicateVerdict(session: Session, sig: string, tool: string, label: string): Verdict {
     const cycle = findCycle(session.journal, sig)
-    const attempt = this.bump(session, cycle ? cycleKey(cycle) : "running:" + sig)
+    const attempt = cycle ? this.bumpCycle(session, cycle) : this.bump(session, "running:" + sig)
     const slate = cycle
       ? slateFor(session.journal, cycle)
       : [`- ${label} > this exact call is already running (${attempt}x)`]
@@ -919,6 +921,28 @@ export class LoopUnblock {
 
   private bump(session: Session, key: string): number {
     const attempt = (session.attempts.get(key) ?? 0) + 1
+    session.attempts.set(key, attempt)
+    return attempt
+  }
+
+  /**
+   * One ladder per blocked call. A call first blocked while it was running is
+   * counted under `running:<sig>`; once the journal shows the same call as a
+   * cycle the attempt already reached moves to the key of the cycle, at the
+   * higher of the two, and the running entry is dropped so a stale value
+   * cannot pull the ladder back down.
+   */
+  private bumpCycle(session: Session, cycle: Cycle): number {
+    const key = cycleKey(cycle)
+    let reached = session.attempts.get(key) ?? 0
+    for (const entry of cycle.entries) {
+      const running = "running:" + entry.sig
+      const carried = session.attempts.get(running)
+      if (carried === undefined) continue
+      session.attempts.delete(running)
+      if (carried > reached) reached = carried
+    }
+    const attempt = reached + 1
     session.attempts.set(key, attempt)
     return attempt
   }
