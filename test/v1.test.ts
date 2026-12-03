@@ -1,3 +1,4 @@
+// test-guard: allow the capture of the plugin's own stderr; these are not the code under test
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import LoopUnblockV1 from "../src/v1.ts"
@@ -98,6 +99,7 @@ test("the 1.x adapter never blocks sleep, watch or tail -f", async () => {
   }
 })
 
+// test-guard: allow the 1.x adapter must mirror the 2.x adapter; this is the other entry point, not a duplicate
 test("the 1.x adapter counts a call that is still running as a repetition", async () => {
   const { start } = await host()
   assert.equal(await start("bash", { command: "npm test" }), "ran")

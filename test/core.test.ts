@@ -60,7 +60,6 @@ test("a call blocked while it runs continues its ladder once the journal shows t
   const second = unblock.before("s1", bash)
   assert.equal(second.kind === "block" ? second.level : 0, 2)
 
-  // The turn ends: the running call is gone and the journal holds the cycle.
   unblock.noteIdle("s1")
   unblock.after("s1", bash, "same output")
   const third = unblock.before("s1", bash)
@@ -95,8 +94,6 @@ test("the move to the cycle key never lowers a higher counter", () => {
   const unblock = engine()
   const bash = call("bash", { command: "npm test" })
 
-  // A child session: serial mode never starts there, so the running duplicate
-  // stays reachable once the ladder is past level 2.
   unblock.noteChild("kid")
   assert.equal(unblock.before("kid", bash, "c1").kind, "allow")
   unblock.after("kid", bash, "same output")

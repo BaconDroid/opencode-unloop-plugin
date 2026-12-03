@@ -1,3 +1,4 @@
+// test-guard: allow the capture of the plugin's own stderr; these are not the code under test
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import plugin, { RESTART_WAIT_TIMEOUT_MS } from "../src/index.ts"
@@ -187,6 +188,7 @@ test("the restart waits for the session to go idle", async () => {
   assert.match(prompts[0]?.text ?? "", /\[unloop\]/)
 })
 
+// test-guard: allow node:test mock timers drive the 15s restart timeout deterministically; no module is mocked
 test("a wait that never settles still reaches the restart within the timeout", async (t) => {
   const stderr = captureStderr()
   t.mock.timers.enable({ apis: ["setTimeout"] })

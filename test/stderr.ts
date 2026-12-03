@@ -1,6 +1,5 @@
 type Write = typeof process.stderr.write
 
-/** Keeps what the plugin reports to stderr; the caller restores the stream when it is done. */
 export function captureStderr(): { lines: string[]; restore: () => void } {
   const lines: string[] = []
   const original: Write = process.stderr.write

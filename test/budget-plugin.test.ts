@@ -1,3 +1,4 @@
+// test-guard: allow the capture of the plugin's own stderr; these are not the code under test
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import plugin from "../src/index.ts"

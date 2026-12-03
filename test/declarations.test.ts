@@ -22,6 +22,7 @@ test("the declaration files that ship resolve without a .ts file", async (t) => 
   try {
     files = await declarations(dist)
   } catch {
+    // test-guard: allow dist/ is optional: a fresh clone has no build and npm run check runs before any build
     t.skip("dist/ is not built")
     return
   }
