@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 (2026-12-04)
+
+- Catches a rotation, not only a cycle: a call that has already run three times in the journal with the same result, in a session whose results since its first run are all results it already had, is a loop. A model that re-reads four files in a changing order never repeats a suffix of three calls, so the period-1-to-3 rule never matched it, and a real session spent twenty minutes rotating over eleven commands without one intervention. The rotation keeps the same four levels and the same slates.
+- Counts a result as progress once, not every time it differs from the previous one: re-reading output the journal already holds no longer restarts the `maxTurnMinutes` clock, so a rotation now reaches the time budget even when no single call repeats back to back. The clock still starts over on a genuinely new result, a file edit or a new user message.
+- Keeps the journal across processes and reloads: the state of a session is written to `.unloop/<sessionID>.json` as the session works, at most once every two seconds, and read back the first time a process sees the session. The journal used to live in memory only, so a plugin rebuild or a second host process serving the same session started from an empty journal and detected nothing. The stored journal now carries the result hash and the output fingerprint; a file written by an earlier version still loads.
+- Records the reproducing case in the tests: a four-call rotation, its escalation, a rotation cancelled by one new result, the time budget over repeated results, and the journal surviving a restore from the stored state.
+
 ## 0.2.0 (2026-12-02)
 
 - A session whose `session.get` reports a parent runs as a subagent: at the third repetition it gets a report to its caller (what it already tried, what is blocking it, what it needs) instead of a restart, and from the fourth repetition on the turn is aborted. A subagent never spends the restart budget and is never prompted or restarted by the plugin, so its final message is what reaches the orchestrator. The parent is looked up once per session; a lookup that fails counts as an orchestrator. Orchestrator sessions keep their levels and their restarts.

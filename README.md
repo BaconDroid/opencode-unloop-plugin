@@ -18,7 +18,9 @@ the user to notice.
 
 Every session keeps a journal of the calls it made: tool name, arguments and a
 hash of the result. A call is a loop when it extends a cycle of period 1 to 3
-that already repeated with identical results.
+that already repeated with identical results, or when it is part of a rotation:
+the same call has already run three times in the journal with the same result,
+and every result since its first run is one the session already had.
 
 The hash is taken over the text of the result, without the timings and the
 timestamps, so two runs of the same call with the same output are the same
@@ -26,10 +28,16 @@ result.
 
 - period 1: the same call over and over (`npm test`, `npm test`, `npm test`),
 - period 2: two calls that alternate (`read a.ts`, `read b.ts`, `read a.ts`, ...),
-- period 3: three calls that rotate.
+- period 3: three calls that rotate,
+- a rotation: a set of calls re-run in any order, each returning the same
+  result (`git status`, `grep a`, `git diff`, `git status`, `grep a`, ...). A
+  model that re-reads four files in a changing order never repeats a suffix of
+  three calls, but it is as stuck as one that does, so the rotation is caught
+  from the third run of a call with the same result.
 
 A cycle whose results differ is not a loop, so polling until something finishes
-still works.
+still works. A single new result in the span of the rotation cancels it: the
+session did learn something, and the time budget is what covers the rest.
 
 ## The levels
 
@@ -109,10 +117,12 @@ used up the next breach stops the turn and the model states what it needs from
 the user. The budget starts over after an intervention, so the model gets one
 more window of the same size.
 
-- `maxTurnMinutes` counts the minutes a turn goes without progress: a tool
-  result that differs from the previous one, a file edit, or a new user
-  message starts the clock over. A turn that keeps producing new results is
-  never stopped, a turn whose results stop changing is.
+- `maxTurnMinutes` counts the minutes a turn goes without progress: a result
+  the journal of the session does not hold yet, a file edit, or a new user
+  message starts the clock over. A result counts once: re-running the same
+  calls and re-reading the same output does not restart the clock, which is
+  what a rotation of several calls does. A turn that keeps producing new
+  results is never stopped, a turn whose results stop changing is.
 - `maxConsecutiveFailures` counts from the last user message, and a new message
   gives it back.
 - `maxTokensPerTurn` counts the tokens of the turn. OpenCode reports them with
@@ -137,8 +147,10 @@ more window of the same size.
 
 ## The state of a session on disk
 
-When a loop reaches level 3 the state of the session is written to
-`<project>/.unloop/<sessionID>.json`, the way a file-based agent loop
+The state of a session is written to `<project>/.unloop/<sessionID>.json` as
+the session works, at most once every two seconds, and immediately when a loop
+reaches level 3. It carries the journal of the calls, the goal, the slate of
+what was tried and the counters of the levels, the way a file-based agent loop
 keeps its memory in files instead of in the context of the model:
 
 ```json
@@ -146,12 +158,21 @@ keeps its memory in files instead of in the context of the model:
   "v": 1,
   "goal": "make the test suite green",
   "slate": ["- bash `npm test` > FAIL (2x)"],
-  "journal": [{ "tool": "bash", "label": "bash `npm test`", "summary": "FAIL", "sig": "..." }],
+  "journal": [
+    { "tool": "bash", "label": "bash `npm test`", "summary": "FAIL", "sig": "...", "result": "...", "head": "..." }
+  ],
   "attempts": { "1:...": 3 },
   "relaunches": 1,
   "updatedAt": 1767225600000
 }
 ```
+
+The plugin reloads that file the first time it sees a session, so a journal
+survives the two things that used to empty it: the plugin is rebuilt when its
+own files change, and two host processes (a desktop app and a background
+service, for instance) can serve the same session one after the other. The
+file is read once per session and per process, and the in-memory journal is
+what the detection uses from then on.
 
 The slate of the file is the restart that is pending: it is empty once the
 restart was done, and the rest of the file stays as the record of the loop.

@@ -103,7 +103,7 @@ export type LoopState = {
   v: 1
   goal?: string
   slate: string[]
-  journal: { tool: string; label: string; summary: string; sig: string }[]
+  journal: { tool: string; label: string; summary: string; sig: string; result: string; head: string }[]
   attempts: Record<string, number>
   relaunches: number
   updatedAt: number
@@ -146,6 +146,11 @@ type Entry = {
 type Cycle = {
   period: number
   entries: Entry[]
+  /**
+   * The block is not a suffix cycle but a set of calls the model keeps
+   * re-running in any order, each returning a result it already has.
+   */
+  rotation?: boolean
 }
 
 /** A tool call that is running right now. */
@@ -221,6 +226,20 @@ const DEFAULT_MAX_TOKENS_PER_TURN = 0
 /** The failed calls the slate keeps: the newest ones, so a session that never succeeds stays bounded. */
 const MAX_FAILURES = 50
 const MAX_PERIOD = 3
+/**
+ * How many times a call must already appear in the journal with the same
+ * result before the window counts as a rotation. Two occurrences plus the call
+ * being decided is the third run, the point where a suffix cycle of one call is
+ * caught as well.
+ */
+export const MIN_ROTATION_OCCURRENCES = 2
+
+/**
+ * How many calls the rotation looks back over. A rotation fills this window
+ * with results it already had: the larger it is, the more calls a session must
+ * spend re-reading the same output before it counts.
+ */
+export const ROTATION_LOOKBACK = 8
 
 const DEFAULT_REASONING_THRESHOLD = 0.6
 const DEFAULT_REASONING_CONSECUTIVE = 3
@@ -427,6 +446,34 @@ export function findCycle(journal: Entry[], sig: string): Cycle | undefined {
 
 function cycleKey(cycle: Cycle): string {
   return cycle.period + ":" + cycle.entries.map((entry) => entry.sig).join(",")
+}
+
+/**
+ * The rotation a call continues: the call has already run `MIN_ROTATION_OCCURRENCES`
+ * times in the window with the same result, and no result after its first run
+ * was new. A model that re-runs a set of diagnostics in a changing order never
+ * repeats a suffix of three calls, but it is as stuck as one that does.
+ */
+export function findRotation(journal: Entry[], sig: string): Cycle | undefined {
+  const window = journal.slice(-Math.min(journal.length, ROTATION_LOOKBACK))
+  const same = window.filter((entry) => entry.sig === sig)
+  if (same.length < MIN_ROTATION_OCCURRENCES) return undefined
+  const result = same[same.length - 1]!.result
+  if (!same.every((entry) => entry.result === result)) return undefined
+
+  const counts = new Map<string, number>()
+  for (const entry of window) counts.set(entry.result, (counts.get(entry.result) ?? 0) + 1)
+  for (const count of counts.values()) if (count < 2) return undefined
+
+  const entries: Entry[] = []
+  for (let index = window.length - 1; index >= 0; index--) {
+    const entry = window[index]!
+    if (entries.some((kept) => kept.sig === entry.sig)) continue
+    entries.push(entry)
+  }
+  const current = entries.findIndex((entry) => entry.sig === sig)
+  if (current > 0) entries.unshift(...entries.splice(current, 1))
+  return { period: entries.length, entries, rotation: true }
 }
 
 /** One line per call of the cycle, with how often it ran with the same result. */
@@ -654,6 +701,10 @@ export class LoopUnblock {
     if (cycle) {
       return this.cycleVerdict(session, cycle)
     }
+    const rotation = findRotation(session.journal, sig)
+    if (rotation) {
+      return this.rotationVerdict(session, rotation, sig)
+    }
     const verdict = this.budgetVerdict(session)
     if (verdict.kind === "allow") this.track(sessionID, callID, sig, call)
     return verdict
@@ -681,8 +732,8 @@ export class LoopUnblock {
       return
     }
     const entry = entryOf(call, result)
-    const previous = session.journal[session.journal.length - 1]
-    if (!previous || previous.result !== entry.result) session.lastProgressAt = this.now()
+    const seen = session.journal.some((other) => other.result === entry.result)
+    if (!seen) session.lastProgressAt = this.now()
     session.journal.push(entry)
     if (session.journal.length > this.window) session.journal.shift()
     if (status === "error") this.pushFailure(session, entry)
@@ -783,6 +834,8 @@ export class LoopUnblock {
         label: entry.label,
         summary: entry.summary,
         sig: entry.sig,
+        result: entry.result,
+        head: entry.head,
       })),
       attempts: Object.fromEntries(session.attempts),
       relaunches: session.relaunches,
@@ -793,6 +846,30 @@ export class LoopUnblock {
   /** What has been tried, as text: the slate that survives a compaction. */
   triedText(sessionID: string): string {
     return this.sessions.get(sessionID)?.slate.join("\n") ?? ""
+  }
+
+  /**
+   * Loads a session from its stored state. The plugin is rebuilt on every file
+   * change of its own install and two host processes can share a session, so
+   * the journal has to survive the process that recorded it.
+   */
+  restore(sessionID: string, state: LoopState): void {
+    const session = this.session(sessionID)
+    if (state.goal) session.goal = state.goal
+    session.slate = [...state.slate]
+    session.journal = state.journal
+      .map((entry) => ({
+        tool: entry.tool,
+        sig: entry.sig,
+        result: entry.result,
+        label: entry.label,
+        summary: entry.summary,
+        head: entry.head,
+      }))
+      .slice(-this.window)
+    session.attempts = new Map(Object.entries(state.attempts))
+    session.relaunches = state.relaunches
+    session.lastProgressAt = this.now()
   }
 
   /**
@@ -920,6 +997,11 @@ export class LoopUnblock {
   private cycleVerdict(session: Session, cycle: Cycle): Verdict {
     const attempt = this.bumpCycle(session, cycle)
     return this.block(session, attempt, slateFor(session.journal, cycle), cycle, false)
+  }
+
+  private rotationVerdict(session: Session, rotation: Cycle, sig: string): Verdict {
+    const attempt = this.bump(session, "rotation:" + sig)
+    return this.block(session, attempt, slateFor(session.journal, rotation), rotation, false)
   }
 
   private duplicateVerdict(session: Session, sig: string, tool: string, label: string): Verdict {
@@ -1167,12 +1249,20 @@ export class LoopUnblock {
     const offending = cycle.entries[0]?.label ?? shape
     const reason = stillRunning
       ? `you have started ${shape} ${attempt} times, the last one is still running`
-      : `you have repeated ${shape} ${attempt} times with identical results`
+      : cycle.rotation
+        ? `you have re-run the same ${cycle.entries.length} calls ${attempt} times, each returning a result you already had`
+        : `you have repeated ${shape} ${attempt} times with identical results`
     if (level === 1) {
       if (stillRunning) {
         return (
           `unloop blocked this call: ${offending} is already running with the same input. ` +
           `Wait for the running call to finish and use the result you already have, or take a different next step.`
+        )
+      }
+      if (cycle.rotation) {
+        return (
+          `unloop blocked this call: you have already run ${offending} with the same input and it keeps returning ` +
+          `the same result, and you are making no progress. Use a result you already have, or take a different next step.`
         )
       }
       return (

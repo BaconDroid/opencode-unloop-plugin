@@ -1,6 +1,6 @@
 {
   "name": "opencode-unloop-plugin",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OpenCode plugin that unblocks a model stuck in a repeated tool-call loop: it grades the repetition, breaks it with a slate of what was tried, and restarts the turn",
   "type": "module",
   "main": "./dist/index.js",

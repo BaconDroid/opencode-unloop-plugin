@@ -103,6 +103,8 @@ export function stateFromValue(value: unknown): LoopState | undefined {
         label: entry.label,
         summary: entry.summary,
         sig: entry.sig,
+        result: typeof entry.result === "string" ? entry.result : "",
+        head: typeof entry.head === "string" ? entry.head : "",
       }))
     : []
   const attempts =
@@ -124,7 +126,9 @@ export function stateFromValue(value: unknown): LoopState | undefined {
   }
 }
 
-function isJournalEntry(value: unknown): value is { tool: string; label: string; summary: string; sig: string } {
+function isJournalEntry(
+  value: unknown,
+): value is { tool: string; label: string; summary: string; sig: string; result?: string; head?: string } {
   if (typeof value !== "object" || value === null) return false
   const entry = value as Record<string, unknown>
   return (

@@ -30,6 +30,9 @@ const MAX_PARENT_LOOKUPS = 500
 /** How long a restart waits for the session to go idle before it goes ahead. */
 export const RESTART_WAIT_TIMEOUT_MS = 15_000
 
+/** The least time between two writes of the state of a session. */
+const SAVE_INTERVAL_MS = 2_000
+
 const plugin: Plugin.Plugin = {
   id: "unloop",
 
@@ -40,8 +43,31 @@ const plugin: Plugin.Plugin = {
     const directory = projectDirectory(ctx)
     const handled = new Map<string, number>()
     const parents = new Map<string, Promise<boolean>>()
+    const hydrated = new Set<string>()
+    const lastSaved = new Map<string, number>()
+
+    /**
+     * Loads a session from where the last process left it. The plugin is
+     * rebuilt when its own files change, and two host processes can share a
+     * session, so the journal cannot live in memory alone.
+     */
+    const hydrate = async (sessionID: string): Promise<void> => {
+      if (hydrated.has(sessionID)) return
+      hydrated.add(sessionID)
+      const state = await loadState(ctx, directory, sessionID)
+      if (state) engine.restore(sessionID, state)
+    }
+
+    /** Writes the state of a session, at most once per interval. */
+    const persistSoon = (sessionID: string): void => {
+      const now = Date.now()
+      if (now - (lastSaved.get(sessionID) ?? 0) < SAVE_INTERVAL_MS) return
+      lastSaved.set(sessionID, now)
+      void saveState(ctx, engine, directory, sessionID)
+    }
 
     await ctx.tool.hook("execute.before", async (event) => {
+      await hydrate(event.sessionID)
       if (await isChildSession(ctx, parents, event.sessionID)) engine.noteChild(event.sessionID)
       const verdict = engine.before(
         event.sessionID,
@@ -63,6 +89,7 @@ const plugin: Plugin.Plugin = {
     })
 
     await ctx.tool.hook("execute.after", async (event) => {
+      await hydrate(event.sessionID)
       const failed = event.status === "error"
       const result = failed ? event.error : event.result
       engine.after(
@@ -72,17 +99,20 @@ const plugin: Plugin.Plugin = {
         failed ? "error" : "completed",
         event.id,
       )
+      persistSoon(event.sessionID)
     })
 
     await ctx.session.hook("prompt", async (event) => {
       const text = event.prompt?.text ?? ""
       if (!text || text.includes(RELAUNCH_MARKER)) return
+      await hydrate(event.sessionID)
       const goal = engine.noteUserMessage(event.sessionID, text)
       if (goal) await saveGoal(ctx, event.sessionID, goal)
     })
 
     if (options.pruneEnabled) {
       await ctx.session.hook("context", async (event) => {
+        await hydrate(event.sessionID)
         const marks = engine.poisonMarks(event.sessionID)
         if (marks.length === 0) return
         try {
@@ -92,6 +122,7 @@ const plugin: Plugin.Plugin = {
     }
 
     await ctx.session.hook("compaction", async (event) => {
+      await hydrate(event.sessionID)
       const tried = engine.triedText(event.sessionID)
       if (!tried) return
       event.system.push({ type: "text", text: `unloop - already tried, do not repeat:\n${tried}` })
