@@ -180,6 +180,14 @@ type Reasoning = {
   chunks: string[]
   /** The offset of every chunk in the whole reasoning text. */
   starts: number[]
+  /** The bigrams of each chunk, kept so a delta does not re-read the chunks before it. */
+  sets: Set<string>[]
+  /** How similar each neighbouring pair of chunks is, oldest pair first. */
+  similarities: number[]
+}
+
+function emptyReasoning(): Reasoning {
+  return { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [], sets: [], similarities: [] }
 }
 
 type Session = {
@@ -665,7 +673,7 @@ export class LoopUnblock {
         failures: [],
         tokens: 0,
         tokenBaseline: 0,
-        reasoning: { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [] },
+        reasoning: emptyReasoning(),
         interventions: 0,
         lastSteerAt: -1,
         lastRestartAt: -1,
@@ -755,7 +763,7 @@ export class LoopUnblock {
     session.lastProgressAt = this.now()
     session.tokenBaseline = session.tokens
     session.interventions = 0
-    session.reasoning = { messageID: "", ordinal: -1, tail: "", offset: 0, chunks: [], starts: [] }
+    session.reasoning = emptyReasoning()
     session.serial = false
     this.clearLive(sessionID)
     if (!goal) return undefined
@@ -909,19 +917,22 @@ export class LoopUnblock {
     while (reasoning.tail.length >= this.reasoningChunkSize) {
       reasoning.starts.push(reasoning.offset)
       reasoning.chunks.push(reasoning.tail.slice(0, this.reasoningChunkSize))
+      reasoning.sets.push(bigrams(reasoning.chunks[reasoning.chunks.length - 1]!))
       reasoning.tail = reasoning.tail.slice(this.reasoningChunkSize)
       reasoning.offset += this.reasoningChunkSize
+      const last = reasoning.chunks.length - 1
+      if (last > 0) {
+        reasoning.similarities.push(jaccard(reasoning.sets[last - 1]!, reasoning.sets[last]!))
+      }
       if (reasoning.chunks.length > REASONING_WINDOW) {
         reasoning.chunks.shift()
         reasoning.starts.shift()
+        reasoning.sets.shift()
+        reasoning.similarities.shift()
       }
     }
-    const similarities: number[] = []
-    for (let index = 1; index < reasoning.chunks.length; index++) {
-      similarities.push(jaccard(bigrams(reasoning.chunks[index - 1]!), bigrams(reasoning.chunks[index]!)))
-    }
-    if (similarities.length < this.reasoningConsecutive) return undefined
-    const run = similarities.slice(similarities.length - this.reasoningConsecutive)
+    if (reasoning.similarities.length < this.reasoningConsecutive) return undefined
+    const run = reasoning.similarities.slice(reasoning.similarities.length - this.reasoningConsecutive)
     if (!run.every((similarity) => similarity >= this.reasoningThreshold)) return undefined
     const first = reasoning.starts[reasoning.starts.length - this.reasoningConsecutive - 1] ?? 0
     return { similarity: Math.min(...run), consecutive: this.reasoningConsecutive, cut: first }
