@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 (2026-12-04)
+
+- Removes the OpenCode 1.x entry: `src/v1.ts`, its `./v1` export, its tests and the `@opencode-ai/plugin` peer dependency are gone. Only OpenCode 2.x is supported, and two engine methods that existed for the 1.x adapter (`noteFailure`, `noteSuccess`) went with it. A host on OpenCode 1.x no longer loads the plugin; nothing else changes for 2.x.
+
 ## 0.3.0 (2026-12-04)
 
 - Catches a rotation, not only a cycle: a call that has already run three times in the journal with the same result, in a session whose results since its first run are all results it already had, is a loop. A model that re-reads four files in a changing order never repeats a suffix of three calls, so the period-1-to-3 rule never matched it, and a real session spent twenty minutes rotating over eleven commands without one intervention. The rotation keeps the same four levels and the same slates.

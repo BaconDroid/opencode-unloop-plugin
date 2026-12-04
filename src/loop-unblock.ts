@@ -7,7 +7,7 @@
  * applies.
  *
  * The core knows nothing about OpenCode: the adapters in `index.ts` (OpenCode
- * 2.x) and `v1.ts` (OpenCode 1.x) feed it calls and act on its verdicts.
+ * 2.x) feeds it calls and acts on its verdicts.
  */
 import { createHash } from "node:crypto"
 
@@ -799,16 +799,6 @@ export class LoopUnblock {
   noteUsage(sessionID: string, usage: TokenUsage): void {
     const session = this.session(sessionID)
     session.tokens = totalTokens(usage)
-  }
-
-  /** A tool call that failed, counted towards the consecutive-failure budget. */
-  noteFailure(sessionID: string, call: ToolCall, result: unknown): void {
-    this.pushFailure(this.session(sessionID), entryOf(call, result))
-  }
-
-  /** A tool call that succeeded: the streak of failures ends here. */
-  noteSuccess(sessionID: string): void {
-    this.clearFailures(this.session(sessionID))
   }
 
   /** The restart waiting for the session to go idle, if there is one. */

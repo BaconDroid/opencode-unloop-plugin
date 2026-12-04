@@ -2,10 +2,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import plugin from "../src/index.ts"
-import LoopUnblockV1 from "../src/v1.ts"
 
 type Hook = (event: never) => Promise<void> | void
-type AnyHook = (...args: never[]) => Promise<void> | void
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 
@@ -102,78 +100,4 @@ test("the 2.x adapter leaves the budgets off by default", async () => {
   await report({ input: 900_000, output: 400_000 })
   assert.equal(await run("read", { filePath: "a.ts" }), "ran")
   assert.equal(await run("bash", { command: "npm test" }, "error"), "ran")
-})
-
-async function v1host(options: Record<string, unknown> = {}) {
-  const hooks: Record<string, AnyHook> = {}
-  const client = {
-    session: {
-      abort: async () => {},
-      prompt: async () => {},
-      promptAsync: async () => {},
-    },
-  }
-
-  const hooksObject = await LoopUnblockV1({ client } as never, options as never)
-  for (const [name, callback] of Object.entries(hooksObject)) {
-    if (typeof callback === "function") hooks[name] = callback as Hook
-  }
-
-  async function run(tool: string, input: unknown) {
-    const event = { tool, sessionID: "s1", callID: "c1" }
-    try {
-      await hooks["tool.execute.before"]!(event as never, { args: input } as never)
-    } catch (error) {
-      return "BLOCKED: " + (error as Error).message
-    }
-    await hooks["tool.execute.after"]!({ ...event, args: input } as never, {
-      title: tool,
-      output: "same output",
-      metadata: {},
-    } as never)
-    return "ran"
-  }
-
-  async function part(callID: string, tool: string, input: unknown, status: "error" | "completed") {
-    const state =
-      status === "error"
-        ? { status, input, error: "boom", time: { start: 0, end: 1 } }
-        : { status, input, output: "same output", title: tool, metadata: {}, time: { start: 0, end: 1 } }
-    await hooks["event"]!({
-      event: {
-        type: "message.part.updated",
-        properties: {
-          part: { id: "p1", sessionID: "s1", messageID: "m1", type: "tool", callID, tool, state },
-        },
-      },
-    } as never)
-  }
-
-  return { run, part }
-}
-
-test("the 1.x adapter counts a failed tool part towards the failure budget", async () => {
-  const { run, part } = await v1host({ maxConsecutiveFailures: 2 })
-
-  assert.equal(await run("bash", { command: "npm test" }), "ran")
-  await part("c1", "bash", { command: "npm test" }, "error")
-
-  assert.equal(await run("bash", { command: "npm run build" }), "ran")
-  await part("c2", "bash", { command: "npm run build" }, "error")
-
-  const blocked = await run("bash", { command: "npm run lint" })
-  assert.match(blocked, /^BLOCKED: unloop blocked this call/)
-  assert.match(blocked, /todowrite/)
-})
-
-test("the 1.x adapter ends the streak of failures on a tool part that succeeded", async () => {
-  const { run, part } = await v1host({ maxConsecutiveFailures: 2 })
-
-  assert.equal(await run("bash", { command: "npm test" }), "ran")
-  await part("c1", "bash", { command: "npm test" }, "error")
-
-  assert.equal(await run("bash", { command: "npm run build" }), "ran")
-  await part("c2", "bash", { command: "npm run build" }, "completed")
-
-  assert.equal(await run("bash", { command: "npm run lint" }), "ran")
 })

@@ -131,12 +131,6 @@ more window of the same size.
   again: a long turn with many steps spends millions of tokens without being
   wrong. Set a number that fits your model.
 - The budgets never block `sleep`, `watch` and `tail -f`.
-- OpenCode 1.x takes the options of a plugin as a `[package, options]` tuple,
-  so the `v1` entry reads them this way:
-
-  ```json
-  { "plugin": [["opencode-unloop-plugin/v1", { "maxRelaunches": 2 }]] }
-  ```
 
 ## What it never blocks
 
@@ -273,9 +267,7 @@ is off by default: pruning changes what the model reads.
 
 A compaction throws the history of a session away and keeps a summary of it.
 The slate of the last loop is added to that compaction, so the model reads what
-was already tried and does not run the same call again after the summary: the
-`session.compaction` hook in 2.x, the `experimental.session.compacting` hook in
-1.x.
+was already tried and does not run the same call again after the summary.
 
 ## The other options
 
@@ -317,29 +309,21 @@ Copying the loose `dist/*.js` files does not work: OpenCode loads every `.js`
 file in that folder as a plugin of its own, and the helper modules fail with
 `Plugin must export a default definition`. Restart OpenCode.
 
-OpenCode 1.x uses the older plugin API: point `plugin` at `opencode-unloop-plugin/v1`.
-
 ## Limits
 
 - It remembers the last `window` calls (30) of up to `maxSessions` sessions
-  (200), in memory only.
+  (200) in memory, and writes the journal of a session to `.unloop/` once a
+  call repeats.
 - A file edit is recognised by the tool name (`edit`, `write`, `patch`, ...); a
   file written by a shell command is not noticed.
-- It relies on OpenCode 2.x's `tool.hook("execute.before" | "execute.after")`
-  plugin API, and on the 1.x `tool.execute.before` hook for the `v1` entry.
-- The 2.x entry waits for the end of a turn with the `session.execution.succeeded`,
-  `session.execution.failed` and `session.execution.interrupted` events. The
-  `session.idle` event of the older hosts is still listened to, but OpenCode
-  2.4.2 does not publish it any more, and the `experimental.idle` hook of the
-  plugin API does not run after an interruption, so it cannot stand in for it.
-- The token budget needs the `session.usage.updated` event, which OpenCode 2.x
-  sends. The 1.x entry has no token counts, so it has no token budget.
-- The state on disk, the fresh session for the restart, the reasoning-loop
-  guard and the pruned context need the 2.x API. The 1.x entry keeps the
-  levels, the budgets and the restart of the same session, and nothing else:
-  its events carry the parts of a message instead of the
-  `session.reasoning.delta` stream, so the reasoning guard has nothing to
-  read there.
+- It needs OpenCode 2.x: `tool.hook("execute.before" | "execute.after")`, the
+  `session.execution.*` events, `session.usage.updated` and
+  `session.reasoning.delta`. There is no OpenCode 1.x entry any more.
+- It waits for the end of a turn with `session.execution.succeeded`,
+  `session.execution.failed` and `session.execution.interrupted`. The
+  `session.idle` event is still listened to, but OpenCode 2.4.2 does not
+  publish it any more, and the `experimental.idle` hook of the plugin API does
+  not run after an interruption, so it cannot stand in for it.
 - The pruning needs the repeated output to be in the context as text. A tool
   that returns its output in another shape is not found, and nothing is cut.
 
@@ -465,11 +449,9 @@ npm test
 npm run build
 ```
 
-The shipped declarations import types from `@opencode/plugin` (the 2.x line)
-and `@opencode-ai/plugin` (the 1.x line). Both are peer dependencies, so npm
-installs them for you. The shipped JavaScript never imports either at runtime -
-only the types do. On a package manager that does not auto-install peers,
-install the one matching your OpenCode line.
+The shipped declarations import types from `@opencode/plugin` (the 2.x line),
+a peer dependency, so npm installs it for you. The shipped JavaScript never
+imports it at runtime - only the types do.
 
 Typechecking this package itself is clean with `skipLibCheck: false`. The
 upstream SDK declarations are not: they need `@types/node`, and
