@@ -91,7 +91,6 @@ const plugin: Plugin.Plugin = {
         event.id,
       )
       if (verdict.kind === "allow") return
-      persistSoon(event.sessionID, true)
       if (verdict.kind === "block" && verdict.level === 3) {
         await enqueueSave(event.sessionID)
         setTimeout(() => {
@@ -101,6 +100,8 @@ const plugin: Plugin.Plugin = {
         }, 0)
       } else if (verdict.kind === "block" && verdict.level === 4) {
         setTimeout(() => void abortTurn(ctx, event.sessionID), 0)
+      } else {
+        persistSoon(event.sessionID, true)
       }
       throw new Error(verdict.message)
     })
