@@ -8,27 +8,22 @@
  * session. The `session.reasoning.delta` event carries the thinking of the
  * model: a repeated reasoning is steered with `session.synthetic`, and the
  * `session.context` hook prunes the repeated output of the context.
+ *
+ * The pieces this entry composes live beside it: `context.ts` narrows the host
+ * context, `persist.ts` owns the state of a session and `restart.ts` the
+ * restart of a turn.
  */
 import type { Plugin } from "@opencode/plugin"
-import { LoopUnblock, RELAUNCH_MARKER, prunePoisonedText, relaunchText } from "./loop-unblock.ts"
-import type { LoopState, Pending, ReasoningLoop } from "./loop-unblock.ts"
+import { LoopUnblock, RELAUNCH_MARKER, prunePoisonedText } from "./loop-unblock.ts"
+import type { ReasoningLoop } from "./loop-unblock.ts"
+import { isChildSession, projectDirectory } from "./context.ts"
+import type { Context } from "./context.ts"
 import { unloopFailure } from "./log.ts"
 import { readOptions } from "./options.ts"
-import { goalFromValue, goalKey, parseState, readState, stateFromValue, storageKey, writeState } from "./state.ts"
-
-type Context = Parameters<Plugin.Plugin["setup"]>[0]
-
-type Storage = {
-  get: (key: string) => Promise<unknown>
-  set: (key: string, value: unknown) => Promise<void>
-}
+import { loadState, saveGoal, saveState } from "./persist.ts"
+import { abortTurn, performRestart, restart } from "./restart.ts"
 
 const PRUNE_MARKER = "\n[unloop] the repeated output above was cut to break the loop.\n"
-
-const MAX_PARENT_LOOKUPS = 500
-
-/** How long a restart waits for the session to go idle before it goes ahead. */
-export const RESTART_WAIT_TIMEOUT_MS = 15_000
 
 /** The least time between two writes of the state of a session. */
 const SAVE_INTERVAL_MS = 15_000
@@ -192,294 +187,9 @@ const plugin: Plugin.Plugin = {
   },
 }
 
-function projectDirectory(ctx: Context): string | undefined {
-  const directory = ctx.location?.project?.directory
-  return typeof directory === "string" && directory.length > 0 ? directory : undefined
-}
-
-/**
- * True when the host reports a parent session for this one: the call runs in a
- * subagent. The answer never changes, so it is looked up once, and a lookup
- * that fails counts as an orchestrator: a session is never mistaken for a
- * child.
- */
-async function isChildSession(
-  ctx: Context,
-  parents: Map<string, Promise<boolean>>,
-  sessionID: string,
-): Promise<boolean> {
-  let known = parents.get(sessionID)
-  if (!known) {
-    known = resolveParent(ctx, sessionID)
-    parents.set(sessionID, known)
-    if (parents.size > MAX_PARENT_LOOKUPS) parents.delete(parents.keys().next().value!)
-  } else {
-    parents.delete(sessionID)
-    parents.set(sessionID, known)
-  }
-  return known
-}
-
-async function resolveParent(ctx: Context, sessionID: string): Promise<boolean> {
-  if (typeof ctx.session.get !== "function") return false
-  try {
-    const info = await ctx.session.get({ sessionID })
-    const parentID: string | undefined = info?.parentID
-    return typeof parentID === "string" && parentID.length > 0
-  } catch {
-    return false
-  }
-}
-
-function storageOf(ctx: Context): Storage | undefined {
-  const storage = ctx.storage as Storage | undefined
-  if (!storage || typeof storage.get !== "function" || typeof storage.set !== "function") return undefined
-  return storage
-}
-
-async function saveState(
-  ctx: Context,
-  engine: LoopUnblock,
-  directory: string | undefined,
-  sessionID: string,
-): Promise<void> {
-  const state = engine.state(sessionID)
-  try {
-    if (directory) {
-      await writeState(directory, sessionID, state)
-      return
-    }
-    const storage = storageOf(ctx)
-    if (storage) await storage.set(storageKey(sessionID), JSON.parse(JSON.stringify(state)))
-  } catch {}
-}
-
-async function loadState(
-  ctx: Context,
-  directory: string | undefined,
-  sessionID: string,
-): Promise<LoopState | undefined> {
-  if (directory) {
-    const state = await readState(directory, sessionID)
-    if (state) return state
-  }
-  const storage = storageOf(ctx)
-  if (!storage) return undefined
-  try {
-    const value = await storage.get(storageKey(sessionID))
-    if (typeof value === "string") return parseState(value)
-    return stateFromValue(value)
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Keeps the goal of the last user message where a reload of the plugin still
- * finds it: the plugin is rebuilt on every file change of its own install, and
- * the restart that follows would otherwise read an empty memory.
- */
-async function saveGoal(ctx: Context, sessionID: string, goal: string): Promise<void> {
-  const storage = storageOf(ctx)
-  if (!storage) return
-  try {
-    await storage.set(goalKey(sessionID), { goal, at: Date.now() })
-  } catch {}
-}
-
-async function loadGoal(ctx: Context, sessionID: string): Promise<string | undefined> {
-  const storage = storageOf(ctx)
-  if (!storage) return undefined
-  try {
-    return goalFromValue(await storage.get(goalKey(sessionID)))?.goal
-  } catch {
-    return undefined
-  }
-}
-
-async function abortTurn(ctx: Context, sessionID: string): Promise<void> {
-  try {
-    await ctx.session.interrupt({ sessionID })
-  } catch (error) {
-    unloopFailure("the interruption of session " + sessionID + " failed", error)
-  }
-}
-
 /** Sends the steering message. The caller does not await it: a slow host must not delay the other sessions. */
 async function steer(ctx: Context, sessionID: string, text: string): Promise<void> {
   await ctx.session.synthetic({ sessionID, text, delivery: "steer", resume: true })
-}
-
-/**
- * Restarts the turn. The same session is asked again, with the goal and the
- * slate of what was tried. With `freshContextRelaunch` a new session takes
- * the place of the old one.
- */
-async function restart(
-  ctx: Context,
-  engine: LoopUnblock,
-  directory: string | undefined,
-  sessionID: string,
-  handled: Map<string, number>,
-  agent?: string,
-): Promise<void> {
-  await abortTurn(ctx, sessionID)
-  await waitForIdle(ctx, sessionID)
-  await performRestart(ctx, engine, directory, sessionID, handled, agent)
-}
-
-/**
- * Waits for the session to go idle, and no longer than the timeout: a wait
- * that never settles would lose the restart silently. A wait that rejects is
- * treated as settled, as it was before the timeout existed.
- */
-async function waitForIdle(
-  ctx: Context,
-  sessionID: string,
-  ms: number = RESTART_WAIT_TIMEOUT_MS,
-): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    let idle: Promise<void>
-    try {
-      idle = ctx.session.wait({ sessionID }).then(
-        () => undefined,
-        () => undefined,
-      )
-    } catch {
-      idle = Promise.resolve()
-    }
-    const timeout = new Promise<void>((resolve) => {
-      timer = setTimeout(() => {
-        unloopFailure(
-          "the session " + sessionID + " did not go idle in " + ms + "ms, the restart goes ahead",
-          new Error("session.wait did not settle"),
-        )
-        resolve()
-      }, ms)
-      timer.unref?.()
-    })
-    await Promise.race([idle, timeout])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-/**
- * Asks the session again, once. The slate of the memory of the plugin is used
- * when it is there. When it is gone the state on disk takes its place: the
- * file holds the restart that was pending when OpenCode was restarted.
- */
-async function performRestart(
-  ctx: Context,
-  engine: LoopUnblock,
-  directory: string | undefined,
-  sessionID: string,
-  handled: Map<string, number>,
-  agent?: string,
-): Promise<void> {
-  engine.clearLiveCalls(sessionID)
-  const plan = await planRestart(ctx, engine, directory, sessionID)
-  if (!plan) return
-  if (!claim(handled, sessionID, plan.stamp)) return
-  if (engine.usesFreshContext) {
-    const fresh = await createSession(ctx, agent)
-    if (!fresh) return
-    if (!(await promptText(ctx, fresh, plan.text))) return
-  } else {
-    if (!(await promptText(ctx, sessionID, plan.text))) return
-  }
-  if (await consumeState(ctx, directory, sessionID)) handled.delete(sessionID)
-}
-
-type Plan = { text: string; stamp: number }
-
-/**
- * The restart to send and the stamp that tells it apart from the last one. The
- * memory of the plugin goes first, then the state on disk. A pending restart
- * that lost its goal, because the plugin was reloaded, takes the goal of the
- * last user message from the storage.
- */
-async function planRestart(
-  ctx: Context,
-  engine: LoopUnblock,
-  directory: string | undefined,
-  sessionID: string,
-): Promise<Plan | undefined> {
-  const relaunch = engine.takeRelaunch(sessionID)
-  const state =
-    relaunch && relaunch.slate.length > 0 ? undefined : await loadState(ctx, directory, sessionID)
-  const pending: Pending | undefined = state && state.slate.length > 0 ? state : relaunch
-  if (!pending) return undefined
-  const goal = pending.goal ?? (await loadGoal(ctx, sessionID))
-  return {
-    text: relaunchText({ goal, slate: pending.slate, updatedAt: pending.updatedAt }),
-    stamp: pending.updatedAt,
-  }
-}
-
-/** True when this restart was not done yet. */
-function claim(handled: Map<string, number>, sessionID: string, stamp: number): boolean {
-  if (handled.get(sessionID) === stamp) return false
-  handled.set(sessionID, stamp)
-  return true
-}
-
-/**
- * Asks the session again. False when the host refused the prompt: the turn was
- * already aborted and no restart arrived, so the slate of the restart must stay
- * where it is instead of being emptied.
- */
-async function promptText(ctx: Context, sessionID: string, text: string): Promise<boolean> {
-  try {
-    await ctx.session.prompt({ sessionID, text })
-    return true
-  } catch (error) {
-    unloopFailure("the restart of session " + sessionID + " failed", error)
-    return false
-  }
-}
-
-/**
- * The state of a session keeps the slate of the restart that was pending. The
- * slate is empty once the restart was done: the rest of the state stays, as
- * the record of the loop. False when the state could not be written, so the
- * claim of this restart stays and a repeated end of turn cannot restart again.
- */
-async function consumeState(
-  ctx: Context,
-  directory: string | undefined,
-  sessionID: string,
-): Promise<boolean> {
-  try {
-    if (directory) {
-      const state = await readState(directory, sessionID)
-      if (state) await writeState(directory, sessionID, { ...state, slate: [], updatedAt: Date.now() })
-      return true
-    }
-    const storage = storageOf(ctx)
-    if (!storage) return true
-    const value = await storage.get(storageKey(sessionID))
-    const state = typeof value === "string" ? parseState(value) : stateFromValue(value)
-    if (state) await storage.set(storageKey(sessionID), { ...state, slate: [], updatedAt: Date.now() })
-    return true
-  } catch {
-    return false
-  }
-}
-
-async function createSession(ctx: Context, agent?: string): Promise<string | undefined> {
-  try {
-    const created = await ctx.session.create(agent ? { agent } : {})
-    return created.id
-  } catch {
-    try {
-      const created = await ctx.session.create({})
-      return created.id
-    } catch {
-      return undefined
-    }
-  }
 }
 
 function steerText(loop: ReasoningLoop): string {
@@ -492,6 +202,8 @@ function steerText(loop: ReasoningLoop): string {
     "- say what you are stuck on and ask the user.",
   ].join("\n")
 }
+
+export { RESTART_WAIT_TIMEOUT_MS } from "./restart.ts"
 
 export default plugin
 export { LoopUnblock, RELAUNCH_MARKER }

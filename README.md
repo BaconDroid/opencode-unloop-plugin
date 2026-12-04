@@ -449,6 +449,18 @@ npm test
 npm run build
 ```
 
+The source is split by what changes together:
+
+| file | owns |
+|---|---|
+| `loop-unblock.ts` | the detection core: the journal, the levels, the budgets, the slate, the prune marks. No host API. |
+| `index.ts` | the 2.x entry: the hooks, the event stream, the reasoning steer. |
+| `restart.ts` | the restart of a turn: abort, wait for idle, plan, prompt. |
+| `persist.ts` | the state of a session: where it is written and read, the goal, the slate consumed by a restart. |
+| `context.ts` | what the plugin reads from the host context: the project directory, the subagent lookup, the storage. |
+| `state.ts` | the shape of the state file on disk. |
+| `options.ts`, `log.ts`, `replay.ts` | the options, the stderr report, the JSONL replay harness. |
+
 The shipped declarations import types from `@opencode/plugin` (the 2.x line),
 a peer dependency, so npm installs it for you. The shipped JavaScript never
 imports it at runtime - only the types do.

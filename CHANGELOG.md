@@ -2,6 +2,7 @@
 
 ## 0.4.0 (2026-12-04)
 
+- Splits the entry into what changes together: `index.ts` keeps the hooks and the event stream, `restart.ts` takes the restart of a turn, `persist.ts` the state of a session and `context.ts` what the plugin reads from the host context. `index.ts` goes from 505 lines to 218 and the detection core is untouched. Nothing changes at runtime: the package still exports the same names, `RESTART_WAIT_TIMEOUT_MS` moved module but is still exported from the entry.
 - Removes the OpenCode 1.x entry: `src/v1.ts`, its `./v1` export, its tests and the `@opencode-ai/plugin` peer dependency are gone. Only OpenCode 2.x is supported, and two engine methods that existed for the 1.x adapter (`noteFailure`, `noteSuccess`) went with it. A host on OpenCode 1.x no longer loads the plugin; nothing else changes for 2.x.
 
 ## 0.3.0 (2026-12-04)
