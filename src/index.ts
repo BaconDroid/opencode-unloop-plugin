@@ -31,7 +31,7 @@ const MAX_PARENT_LOOKUPS = 500
 export const RESTART_WAIT_TIMEOUT_MS = 15_000
 
 /** The least time between two writes of the state of a session. */
-const SAVE_INTERVAL_MS = 2_000
+const SAVE_INTERVAL_MS = 15_000
 
 const plugin: Plugin.Plugin = {
   id: "unloop",
@@ -45,6 +45,21 @@ const plugin: Plugin.Plugin = {
     const parents = new Map<string, Promise<boolean>>()
     const hydrated = new Set<string>()
     const lastSaved = new Map<string, number>()
+    const writes = new Map<string, Promise<void>>()
+
+    /**
+     * Queues a write of the state of a session. The writes of one session run
+     * in the order they were asked for, and the snapshot is taken when the
+     * write runs, so the file never ends up holding an older state.
+     */
+    const enqueueSave = (sessionID: string): Promise<void> => {
+      const previous = writes.get(sessionID) ?? Promise.resolve()
+      const next = previous
+        .then(() => saveState(ctx, engine, directory, sessionID))
+        .catch(() => {})
+      writes.set(sessionID, next)
+      return next
+    }
 
     /**
      * Loads a session from where the last process left it. The plugin is
@@ -58,12 +73,13 @@ const plugin: Plugin.Plugin = {
       if (state) engine.restore(sessionID, state)
     }
 
-    /** Writes the state of a session, at most once per interval. */
-    const persistSoon = (sessionID: string): void => {
+    /** Writes the state of a session, at most once per interval, and only once a call has repeated. */
+    const persistSoon = (sessionID: string, force = false): void => {
+      if (!force && !engine.hasRepetition(sessionID)) return
       const now = Date.now()
-      if (now - (lastSaved.get(sessionID) ?? 0) < SAVE_INTERVAL_MS) return
+      if (!force && now - (lastSaved.get(sessionID) ?? 0) < SAVE_INTERVAL_MS) return
       lastSaved.set(sessionID, now)
-      void saveState(ctx, engine, directory, sessionID)
+      void enqueueSave(sessionID)
     }
 
     await ctx.tool.hook("execute.before", async (event) => {
@@ -75,8 +91,9 @@ const plugin: Plugin.Plugin = {
         event.id,
       )
       if (verdict.kind === "allow") return
+      persistSoon(event.sessionID, true)
       if (verdict.kind === "block" && verdict.level === 3) {
-        await saveState(ctx, engine, directory, event.sessionID)
+        await enqueueSave(event.sessionID)
         setTimeout(() => {
           void restart(ctx, engine, directory, event.sessionID, handled, event.agent).catch((error) =>
             unloopFailure("the restart of session " + event.sessionID + " failed", error),

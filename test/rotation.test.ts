@@ -110,7 +110,7 @@ test("findRotation sees the set of calls the model keeps re-running", () => {
     result: entry.result,
     label: entry.label,
     summary: entry.summary,
-    head: entry.head,
+    head: "",
   }))
   const rotation = findRotation(journal, journal[journal.length - 1]!.sig)
   assert.ok(rotation)
@@ -179,7 +179,6 @@ test("a state written by an older plugin still loads", () => {
   const parsed = parseState(JSON.stringify(legacy))
   assert.ok(parsed)
   assert.equal(parsed!.journal[0]!.result, "")
-  assert.equal(parsed!.journal[0]!.head, "")
 
   const unblock = new LoopUnblock()
   unblock.restore("s1", parsed!)

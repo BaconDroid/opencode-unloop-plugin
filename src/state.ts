@@ -10,11 +10,14 @@
  * gone (a restart of OpenCode) the prompt of the restart is built from the
  * file.
  */
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { LoopState } from "./loop-unblock.ts"
 
 export const STATE_DIR = ".unloop"
+
+/** The state directories that were created by this process. */
+const made = new Set<string>()
 
 /** The key the state falls back to when the project directory is not known. */
 export function storageKey(sessionID: string): string {
@@ -57,11 +60,21 @@ export function statePath(directory: string, sessionID: string): string {
   return join(directory, STATE_DIR, stateName(sessionID))
 }
 
-/** Writes the state of a session. Returns the path of the file. */
+/**
+ * Writes the state of a session. Returns the path of the file. The write goes
+ * through a temporary file and a rename, so a second process reading the state
+ * never sees half of it.
+ */
 export async function writeState(directory: string, sessionID: string, state: LoopState): Promise<string> {
   const path = statePath(directory, sessionID)
-  await mkdir(join(directory, STATE_DIR), { recursive: true })
-  await writeFile(path, JSON.stringify(state, null, 2) + "\n", "utf8")
+  const folder = join(directory, STATE_DIR)
+  if (!made.has(folder)) {
+    await mkdir(folder, { recursive: true })
+    made.add(folder)
+  }
+  const temporary = path + ".tmp"
+  await writeFile(temporary, JSON.stringify(state, null, 2) + "\n", "utf8")
+  await rename(temporary, path)
   return path
 }
 
@@ -104,7 +117,6 @@ export function stateFromValue(value: unknown): LoopState | undefined {
         summary: entry.summary,
         sig: entry.sig,
         result: typeof entry.result === "string" ? entry.result : "",
-        head: typeof entry.head === "string" ? entry.head : "",
       }))
     : []
   const attempts =
@@ -128,7 +140,7 @@ export function stateFromValue(value: unknown): LoopState | undefined {
 
 function isJournalEntry(
   value: unknown,
-): value is { tool: string; label: string; summary: string; sig: string; result?: string; head?: string } {
+): value is { tool: string; label: string; summary: string; sig: string; result?: string } {
   if (typeof value !== "object" || value === null) return false
   const entry = value as Record<string, unknown>
   return (

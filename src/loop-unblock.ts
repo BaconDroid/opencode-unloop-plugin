@@ -103,7 +103,7 @@ export type LoopState = {
   v: 1
   goal?: string
   slate: string[]
-  journal: { tool: string; label: string; summary: string; sig: string; result: string; head: string }[]
+  journal: { tool: string; label: string; summary: string; sig: string; result: string }[]
   attempts: Record<string, number>
   relaunches: number
   updatedAt: number
@@ -835,7 +835,6 @@ export class LoopUnblock {
         summary: entry.summary,
         sig: entry.sig,
         result: entry.result,
-        head: entry.head,
       })),
       attempts: Object.fromEntries(session.attempts),
       relaunches: session.relaunches,
@@ -846,6 +845,23 @@ export class LoopUnblock {
   /** What has been tried, as text: the slate that survives a compaction. */
   triedText(sessionID: string): string {
     return this.sessions.get(sessionID)?.slate.join("\n") ?? ""
+  }
+
+  /**
+   * True once the journal holds a call that already ran with the same result:
+   * the point from which the session is worth writing to disk. A session that
+   * keeps producing new output is never written, so the state file only costs
+   * something where a loop can start.
+   */
+  hasRepetition(sessionID: string): boolean {
+    const journal = this.sessions.get(sessionID)?.journal ?? []
+    const seen = new Set<string>()
+    for (const entry of journal) {
+      const key = entry.sig + "\u0000" + entry.result
+      if (seen.has(key)) return true
+      seen.add(key)
+    }
+    return false
   }
 
   /**
@@ -864,7 +880,7 @@ export class LoopUnblock {
         result: entry.result,
         label: entry.label,
         summary: entry.summary,
-        head: entry.head,
+        head: "",
       }))
       .slice(-this.window)
     session.attempts = new Map(Object.entries(state.attempts))

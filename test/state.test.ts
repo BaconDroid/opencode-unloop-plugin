@@ -153,6 +153,74 @@ test("a restart whose prompt fails keeps the slate and reports the failure", asy
   }
 })
 
+test("a session that keeps producing new results writes no state file", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
+  try {
+    const { run, userMessage } = await host({}, directory, true)
+    await userMessage("make the test suite green")
+    for (let index = 0; index < 6; index++) {
+      await run("bash", { command: `command ${index}` }, `output ${index}`)
+    }
+    await assert.rejects(readFile(statePath(directory, "s1"), "utf8"), /ENOENT/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("the state is written once a call repeats, without waiting for a block", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
+  try {
+    const { run, userMessage } = await host({}, directory, true)
+    await userMessage("make the test suite green")
+    await run("bash", { command: "npm test" }, "FAIL: 1 test")
+    await run("bash", { command: "npm test" }, "FAIL: 1 test")
+
+    const raw = await until(
+      async () => {
+        try {
+          return JSON.parse(await readFile(statePath(directory, "s1"), "utf8"))
+        } catch {
+          return false
+        }
+      },
+      "the state file",
+    ).then(() => readFile(statePath(directory, "s1"), "utf8"))
+    const state = JSON.parse(raw)
+    assert.equal(state.journal.length, 2)
+    assert.equal(state.journal[0].result, state.journal[1].result)
+    assert.equal(state.slate.length, 0)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a block writes the state at once, even inside the write interval", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "unloop-"))
+  try {
+    const { run, userMessage } = await host({}, directory, true)
+    await userMessage("make the test suite green")
+    for (let index = 0; index < 3; index++) await run("bash", { command: "npm test" }, "FAIL")
+    const blocked = await run("bash", { command: "npm test" }, "FAIL")
+    assert.match(blocked, /blocked this call/)
+
+    const raw = await until(
+      async () => {
+        try {
+          return JSON.parse(await readFile(statePath(directory, "s1"), "utf8"))
+        } catch {
+          return false
+        }
+      },
+      "the state file after the block",
+    ).then(() => readFile(statePath(directory, "s1"), "utf8"))
+    const state = JSON.parse(raw)
+    assert.equal(state.goal, "make the test suite green")
+    assert.ok(state.attempts && Object.keys(state.attempts).length > 0)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test("the state of a session is written when a loop reaches level 3", async () => {
   const directory = await mkdtemp(join(tmpdir(), "unloop-"))
   try {
@@ -170,7 +238,7 @@ test("the state of a session is written when a loop reaches level 3", async () =
     assert.equal(raw.goal, "make the test suite green")
     assert.deepEqual(raw.slate, ["- bash `npm test` > same output (2x)"])
     assert.equal(raw.journal.length, 2)
-    assert.deepEqual(Object.keys(raw.journal[0]).sort(), ["head", "label", "result", "sig", "summary", "tool"])
+    assert.deepEqual(Object.keys(raw.journal[0]).sort(), ["label", "result", "sig", "summary", "tool"])
     assert.equal(raw.journal[0].tool, "bash")
     assert.equal(raw.journal[0].label, "bash `npm test`")
     assert.equal(raw.journal[0].summary, "same output")

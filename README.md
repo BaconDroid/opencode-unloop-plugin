@@ -147,11 +147,14 @@ more window of the same size.
 
 ## The state of a session on disk
 
-The state of a session is written to `<project>/.unloop/<sessionID>.json` as
-the session works, at most once every two seconds, and immediately when a loop
-reaches level 3. It carries the journal of the calls, the goal, the slate of
-what was tried and the counters of the levels, the way a file-based agent loop
-keeps its memory in files instead of in the context of the model:
+The state of a session is written to `<project>/.unloop/<sessionID>.json` only
+once a call has already run with the same result - the point where a loop can
+start - and then at most once every fifteen seconds, plus immediately on a
+block. A session that keeps producing new output writes nothing at all, so the
+file costs nothing until there is something to remember. It carries the journal
+of the calls, the goal, the slate of what was tried and the counters of the
+levels, the way a file-based agent loop keeps its memory in files instead of in
+the context of the model:
 
 ```json
 {
@@ -159,7 +162,7 @@ keeps its memory in files instead of in the context of the model:
   "goal": "make the test suite green",
   "slate": ["- bash `npm test` > FAIL (2x)"],
   "journal": [
-    { "tool": "bash", "label": "bash `npm test`", "summary": "FAIL", "sig": "...", "result": "...", "head": "..." }
+    { "tool": "bash", "label": "bash `npm test`", "summary": "FAIL", "sig": "...", "result": "..." }
   ],
   "attempts": { "1:...": 3 },
   "relaunches": 1,
@@ -167,12 +170,18 @@ keeps its memory in files instead of in the context of the model:
 }
 ```
 
+The file holds the last 30 calls, about 5 KB. It is written through a
+temporary file and a rename, so a second process reading it never sees half a
+write.
+
 The plugin reloads that file the first time it sees a session, so a journal
 survives the two things that used to empty it: the plugin is rebuilt when its
 own files change, and two host processes (a desktop app and a background
 service, for instance) can serve the same session one after the other. The
 file is read once per session and per process, and the in-memory journal is
-what the detection uses from then on.
+what the detection uses from then on. Two processes serving the same session at
+the same time do not merge their journals: the last write wins, so continuity
+covers a hand-over, not a shared turn.
 
 The slate of the file is the restart that is pending: it is empty once the
 restart was done, and the rest of the file stays as the record of the loop.
