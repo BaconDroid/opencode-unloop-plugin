@@ -287,3 +287,30 @@ test("the budgets never block a command that waits", () => {
   clock += 10 * 60_000
   assert.equal(unblock.before("s1", sleep).kind, "allow")
 })
+
+test("a result that differs only by timings is not new progress", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 10, now: () => clock })
+  unblock.noteUserMessage("s1", "rebuild until green")
+
+  unblock.after("s1", call("bash", { command: "cargo build --bin a" }), "error[E0308]: mismatch\nFinished `dev` profile in 1.02s")
+  clock += 9 * 60_000
+  unblock.after("s1", call("bash", { command: "cargo build --bin b" }), "error[E0308]: mismatch\nFinished `dev` profile in 1.47s")
+  clock += 9 * 60_000
+  const verdict = unblock.before("s1", call("bash", { command: "cargo build --bin c" }))
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.budget?.kind : "", "time")
+})
+
+test("a result whose content changes still counts as progress", () => {
+  let clock = START
+  const unblock = new LoopUnblock({ maxTurnMinutes: 10, now: () => clock })
+  unblock.noteUserMessage("s1", "rebuild until green")
+  const build = call("bash", { command: "cargo build" })
+
+  unblock.after("s1", build, "error[E0308]: mismatch\nFinished `dev` profile in 1.02s")
+  clock += 9 * 60_000
+  unblock.after("s1", build, "error[E0432]: unresolved import\nFinished `dev` profile in 1.47s")
+  clock += 9 * 60_000
+  assert.equal(unblock.before("s1", build).kind, "allow")
+})

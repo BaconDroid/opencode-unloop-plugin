@@ -223,6 +223,12 @@ type Session = {
   serial: boolean
   /** The host reports a parent session: this session runs as a subagent. */
   child: boolean
+  /**
+   * Blocks this child has taken this turn, across every cycle. A child that
+   * varies its calls never reaches the fourth repetition of one cycle, so the
+   * per-cycle ladder alone can run for hours; this ceiling stops the turn.
+   */
+  childBlocks: number
 }
 
 const DEFAULT_WINDOW = 30
@@ -231,6 +237,12 @@ const DEFAULT_MAX_RELAUNCHES = 2
 const DEFAULT_MAX_TURN_MINUTES = 30
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 10
 const DEFAULT_MAX_TOKENS_PER_TURN = 0
+/**
+ * Blocks a child may take in one turn before its turn is aborted, whatever
+ * cycle each block belongs to. Six covers a report on a cycle that then
+ * changes shape twice; past that the child is not converging.
+ */
+export const CHILD_BLOCK_LIMIT = 6
 /** The failed calls the slate keeps: the newest ones, so a session that never succeeds stays bounded. */
 const MAX_FAILURES = 50
 const MAX_PERIOD = 3
@@ -291,6 +303,26 @@ const VOLATILE_FIELDS = new Set([
   "updatedAt",
   "ts",
 ])
+
+/**
+ * Durations and clock stamps inside a result's text. Two runs of the same
+ * call differ only by them - a rebuild that prints a new wall time, a log
+ * line with a timestamp - and must still look like the same result, or a
+ * cycle never closes and the time budget keeps restarting on "new" output.
+ * Numbers that carry content (counts, exit codes, line numbers) are kept.
+ */
+const VOLATILE_TEXT: RegExp[] = [
+  /\b\d+(?:\.\d+)?(?:ms|µs|us)\b/g,
+  /\b\d+\.\d+s\b/g,
+  /\bFinished (?:`[^`]*` )?profile in [^\n]*/g,
+  /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g,
+]
+
+function stableResultText(output: string): string {
+  let stable = output
+  for (const pattern of VOLATILE_TEXT) stable = stable.replace(pattern, "#")
+  return stable
+}
 
 const WRITE_TOOL = /(^|[_.-])(edit|multiedit|write|patch|apply_patch)$/i
 
@@ -518,7 +550,7 @@ function entryOf(call: ToolCall, result: unknown): Entry {
   return {
     tool: call.tool,
     sig: signature(call),
-    result: hash(output),
+    result: hash(stableResultText(output)),
     label: describe(call),
     summary: truncate(output, 120) || "(no output)",
     head: output.slice(0, FINGERPRINT_CHARS),
@@ -681,6 +713,7 @@ export class LoopUnblock {
         stamp: 0,
         serial: false,
         child: false,
+        childBlocks: 0,
       }
       this.sessions.set(sessionID, session)
       if (this.sessions.size > this.maxSessions) this.sessions.delete(this.sessions.keys().next().value!)
@@ -736,6 +769,7 @@ export class LoopUnblock {
       session.failures = []
       session.poison = []
       session.serial = false
+      session.childBlocks = 0
       session.lastProgressAt = this.now()
       return
     }
@@ -765,6 +799,7 @@ export class LoopUnblock {
     session.interventions = 0
     session.reasoning = emptyReasoning()
     session.serial = false
+    session.childBlocks = 0
     this.clearLive(sessionID)
     if (!goal) return undefined
     session.goal = truncate(goal, 500)
@@ -1107,11 +1142,13 @@ export class LoopUnblock {
     cycle: Cycle,
     stillRunning: boolean,
   ): Verdict {
-    const level: Level = attempt >= 4 ? 4 : attempt >= 2 ? 2 : 1
-    if (attempt >= 3) this.markPoison(session, cycle)
+    session.childBlocks += 1
+    const overLimit = session.childBlocks >= CHILD_BLOCK_LIMIT
+    const level: Level = overLimit || attempt >= 4 ? 4 : attempt >= 2 ? 2 : 1
+    if (attempt >= 3 || overLimit) this.markPoison(session, cycle)
     const message =
-      attempt >= 3
-        ? this.childMessage(level, cycle, slate, attempt, stillRunning)
+      attempt >= 3 || overLimit
+        ? this.childMessage(level, cycle, slate, attempt, stillRunning, overLimit)
         : this.message(level, cycle, slate, attempt, stillRunning)
     return { kind: "block", level, message, slate, period: cycle.period, attempt }
   }
@@ -1320,11 +1357,14 @@ export class LoopUnblock {
     slate: string[],
     attempt: number,
     stillRunning: boolean,
+    overLimit = false,
   ): string {
     const shape = cycle.period === 1 ? "this exact call" : `a cycle of ${cycle.period} calls`
-    const reason = stillRunning
-      ? `you have started ${shape} ${attempt} times, the last one is still running`
-      : `you have repeated ${shape} ${attempt} times with identical results`
+    const reason = overLimit
+      ? `you have taken ${CHILD_BLOCK_LIMIT} blocked calls this turn across changing cycles`
+      : stillRunning
+        ? `you have started ${shape} ${attempt} times, the last one is still running`
+        : `you have repeated ${shape} ${attempt} times with identical results`
     const head =
       level >= 4
         ? `unloop stopped this turn: ${reason}, and the turn is aborted here.\n`

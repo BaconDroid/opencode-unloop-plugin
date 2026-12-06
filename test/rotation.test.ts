@@ -184,3 +184,14 @@ test("a state written by an older plugin still loads", () => {
   unblock.restore("s1", parsed!)
   assert.equal(unblock.state("s1").journal.length, 1)
 })
+
+test("outputs that differ only by a duration still form a cycle", () => {
+  const unblock = new LoopUnblock()
+  const build = call("bash", { command: "cargo build" })
+  unblock.after("s1", build, "error[E0308]: mismatch\nFinished `dev` profile in 1.02s")
+  unblock.after("s1", build, "error[E0308]: mismatch\nFinished `dev` profile in 1.47s")
+  const verdict = unblock.before("s1", build)
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 1)
+  assert.match(verdict.kind === "block" ? verdict.message : "", /making no progress/i)
+})

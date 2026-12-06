@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { LoopUnblock, RELAUNCH_MARKER, resultText } from "../src/loop-unblock.ts"
+import { LoopUnblock, RELAUNCH_MARKER, resultText, CHILD_BLOCK_LIMIT } from "../src/loop-unblock.ts"
 
 function engine() {
   return new LoopUnblock()
@@ -461,4 +461,42 @@ test("a child session never spends the restart budget", () => {
   assert.equal(unblock.state("s1").relaunches, 0)
   assert.equal(unblock.takeRelaunch("s1"), undefined)
   assert.equal(unblock.relaunchCount("s1"), 0)
+})
+
+test("a child is aborted after CHILD_BLOCK_LIMIT blocks across changing cycles", () => {
+  const unblock = engine()
+  unblock.noteChild("s1")
+
+  for (let index = 0; index < CHILD_BLOCK_LIMIT; index++) {
+    const probe = call("bash", { command: `probe-${index}` })
+    unblock.after("s1", probe, `out-${index}`)
+    unblock.after("s1", probe, `out-${index}`)
+    const verdict = unblock.before("s1", probe)
+    assert.equal(verdict.kind, "block", `block ${index + 1}`)
+    if (index < CHILD_BLOCK_LIMIT - 1) {
+      assert.ok(verdict.kind === "block" && verdict.level < 4, `block ${index + 1} stayed below L4`)
+    } else {
+      assert.equal(verdict.kind === "block" ? verdict.level : 0, 4)
+      assert.match(verdict.kind === "block" ? verdict.message : "", /blocked calls this turn/)
+      assert.match(verdict.kind === "block" ? verdict.message : "", /the turn is aborted/)
+    }
+  }
+})
+
+test("a user message gives a child its block budget back", () => {
+  const unblock = engine()
+  unblock.noteChild("s1")
+  for (let index = 0; index < CHILD_BLOCK_LIMIT; index++) {
+    const probe = call("bash", { command: `probe-${index}` })
+    unblock.after("s1", probe, `out-${index}`)
+    unblock.after("s1", probe, `out-${index}`)
+    unblock.before("s1", probe)
+  }
+  unblock.noteUserMessage("s1", "next task")
+  const fresh = call("bash", { command: "probe-fresh" })
+  unblock.after("s1", fresh, "out")
+  unblock.after("s1", fresh, "out")
+  const verdict = unblock.before("s1", fresh)
+  assert.equal(verdict.kind, "block")
+  assert.equal(verdict.kind === "block" ? verdict.level : 0, 1)
 })

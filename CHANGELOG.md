@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Normalizes timings and clock stamps out of a result's text before hashing it: two runs of the same call that differ only by a duration (`1.02s` vs `1.47s`), a `Finished ... profile in ...` line, or an ISO timestamp now count as the same result. Cycles close on a rebuild that only reprints a wall time, and the time budget no longer restarts on that "new" output. Counts, exit codes and line numbers are kept; the prune fingerprint still uses the original text the context holds.
+- Aborts a subagent's turn after `CHILD_BLOCK_LIMIT` (6) blocked calls in one turn, across every cycle, not only at the fourth repetition of one cycle. A child that keeps changing its calls never reached the per-cycle L4 and could run for hours; the ceiling asks for the same report and stops the turn. A new user message or a file edit gives the budget back. Orchestrator levels are unchanged.
+
 ## 0.4.0 (2026-12-04)
 
 - Splits the entry into what changes together: `index.ts` keeps the hooks and the event stream, `restart.ts` takes the restart of a turn, `persist.ts` the state of a session and `context.ts` what the plugin reads from the host context. `index.ts` goes from 505 lines to 218 and the detection core is untouched. Nothing changes at runtime: the package still exports the same names, `RESTART_WAIT_TIMEOUT_MS` moved module but is still exported from the entry.
