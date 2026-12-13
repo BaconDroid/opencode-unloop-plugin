@@ -44,7 +44,7 @@
     "@opencode/plugin": "^2.4.3"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.4.3",
+    "@opencode/plugin": "2.5.1",
     "@types/node": "^24.12.2",
     "typescript": "^7.0.2"
   }
